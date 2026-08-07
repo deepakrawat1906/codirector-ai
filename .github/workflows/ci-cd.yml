@@ -5,12 +5,13 @@ on:
     branches:
       - 'feature/**'
       - 'develop'
-      - 'master'
+      - 'main'
   pull_request:
     branches:
       - 'feature/**'
       - 'develop'
-      - 'master'
+      - 'main'
+  workflow_dispatch:
 
 jobs:
   test:
@@ -44,7 +45,7 @@ jobs:
   build-and-push:
     name: Build & Push Image to GHCR
     needs: test
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
