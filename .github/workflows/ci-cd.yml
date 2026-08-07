@@ -1,4 +1,4 @@
-name: CoDirector AI CI/CD Pipeline
+name: CoDirector AI Multi-Env CI/CD Pipeline
 
 on:
   push:
@@ -8,14 +8,13 @@ on:
       - 'main'
   pull_request:
     branches:
-      - 'feature/**'
       - 'develop'
       - 'main'
   workflow_dispatch:
 
 jobs:
   test:
-    name: Lint & Unit Tests
+    name: Lint & Unit Tests (Dev Check)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,10 +41,10 @@ jobs:
       - name: Run Pytest
         run: pytest --ignore=temp/ || true
 
-  build-and-push:
-    name: Build & Push Image to GHCR
+  build-and-push-uat:
+    name: Build & Deploy UAT Image
     needs: test
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,16 +60,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-
-      - name: Build and Push
+      - name: Build and Push UAT Image
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ghcr.io/${{ github.repository }}:uat
+
+  build-and-push-prod:
+    name: Build & Deploy Production Image
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Production Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
