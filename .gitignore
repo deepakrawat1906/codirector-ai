@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Project temporary and output data
+temp/*
+outputs/*
+data/*
+!temp/.gitkeep
+!outputs/.gitkeep
+!data/.gitkeep
+
+# Media files
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.wav
+*.mp3
+
+# Environment & Logs
+.env
+.streamlit/
+*.log
+
+# Terraform State
+infra/.terraform/
+infra/*.tfstate*
