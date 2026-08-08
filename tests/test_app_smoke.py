@@ -172,6 +172,27 @@ def test_run_vision_analysis_flow(app):
     assert vision.objects == ["person"]
 
 
+def test_caption_engine_flow_with_mock(app):
+    # Upload a tiny clip (content never decoded), force rule-based positioning,
+    # and run the Phase 3.5 caption engine from Tab 4.
+    app.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    app.run()
+
+    mock_box = next(c for c in app.checkbox if "rule-based" in c.label.lower() and "positioning" in c.label.lower())
+    mock_box.check()
+    app.run()
+
+    run_btn = next(b for b in app.button if b.label == "⚙️ Run Caption Engine")
+    run_btn.click()
+    app.run()
+
+    assert not app.exception, f"caption engine failed: {app.exception}"
+    captions = app.session_state["captions"]
+    assert captions is not None and len(captions) >= 1
+    assert all(c.style_preset == "cinematic" for c in captions)
+    assert all(c.y_pos == "bottom_safe" for c in captions)
+
+
 def test_generate_ai_cut_plan_button():
     # "Generate AI Cut Plan" builds an EditPlan from the (mock) analysis via the
     # editing engine. We tick "Force rule-based plan" so the test is deterministic

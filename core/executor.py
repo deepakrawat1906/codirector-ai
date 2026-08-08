@@ -307,14 +307,18 @@ class RenderExecutor:
         """
         if not ffmpeg_available():
             raise RenderError("ffmpeg/ffprobe not found on PATH — install FFmpeg to render.")
-        src = Path(source_video)
+        # Resolve to absolute paths up front: ffmpeg runs with cwd=work_dir, so a
+        # relative source (e.g. the UI's temp/upload) would resolve against the
+        # render temp dir and fail. Absolute paths are also immune to spaces in
+        # the filename when passed as a single argv element.
+        src = Path(source_video).resolve()
         if not src.exists():
             raise RenderError(f"Source video not found: {src}")
         if not plan.timeline:
             raise RenderError("EditPlan has no timeline segments to render.")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = Path(output_path) if output_path else self.output_dir / f"{src.stem}_cut.mp4"
+        output_path = (Path(output_path) if output_path else self.output_dir / f"{src.stem}_cut.mp4").resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         source_duration = self._probe_duration(src)

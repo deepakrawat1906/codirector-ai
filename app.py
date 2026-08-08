@@ -27,6 +27,7 @@ from core.audio_analyzer import (
     is_librosa_available,
     is_whisper_available,
 )
+from core.caption_engine import CaptionEngine, face_model_available, mediapipe_available
 from core.editing_engine import EditingEngine
 from core.executor import RenderError, RenderExecutor
 from core.feedback import FeedbackStore
@@ -817,14 +818,48 @@ def render_manifest_tab() -> None:
 
 def render_captions_tab() -> None:
     st.subheader("💬 Captions & Style Preview")
-    st.caption("Timed captions with auto-positioning safe zones. Face-collision avoidance arrives with MediaPipe in Phase 3.5.")
+    st.caption("Timed captions with face-aware auto-positioning (MediaPipe) and configurable safe zones.")
 
     styles = _load_caption_styles()
     captions = _build_mock_captions()
 
-    if st.button("♻️ Regenerate mock captions", use_container_width=False):
-        st.session_state["captions"] = _build_mock_captions()
+    col_gen, col_mock = st.columns(2)
+    with col_gen:
+        run_engine = st.button("⚙️ Run Caption Engine", type="primary", use_container_width=True)
+    with col_mock:
+        if st.button("♻️ Regenerate mock captions", use_container_width=True):
+            st.session_state["captions"] = _build_mock_captions()
+    force_mock_captions = st.checkbox(
+        "Force rule-based positioning (skip MediaPipe face detection)",
+        value=False,
+        key="caption_force_mock",
+    )
+    if run_engine:
+        video_name = st.session_state.get("uploaded_video_name")
+        analysis = st.session_state.get("audio_analysis")
+        if analysis is None or (video_name and analysis.video_title != video_name):
+            analysis = generate_mock_audio_analysis(video_name or "clip.mp4")
+        video_path = Path("temp") / video_name if video_name else None
+        engine = CaptionEngine()
+        with st.spinner("Positioning captions — sampling frames for faces…"):
+            generated = engine.generate(
+                analysis,
+                video_path=video_path,
+                style_preset=st.session_state.get("selected_style") or "cinematic",
+                force_mock=force_mock_captions,
+            )
+        st.session_state["captions"] = generated
+        if engine.used_fallback and engine.last_error:
+            st.info(engine.last_error)
+        st.success(f"{len(generated)} captions ready — {engine.repositioned} repositioned off faces.")
     captions = st.session_state.get("captions") or captions
+
+    if mediapipe_available() and face_model_available():
+        st.caption("✅ MediaPipe face detection ready — captions avoid faces automatically.")
+    elif mediapipe_available():
+        st.caption("MediaPipe installed — the face model downloads on demand at first use.")
+    else:
+        st.caption("MediaPipe not installed — caption positioning falls back to rule-based safe zones.")
 
     col_list, col_style = st.columns([2, 1], gap="large")
 
@@ -859,7 +894,7 @@ def render_captions_tab() -> None:
 
     with col_style:
         st.markdown("#### Live preview")
-        selected_style = st.selectbox("Style preset", options=list(styles.keys()), index=0)
+        selected_style = st.selectbox("Style preset", options=list(styles.keys()), index=0, key="selected_style")
         preview_text = st.text_input("Caption text", value=captions[0].text if captions else "Hello world!")
         style = styles.get(selected_style, next(iter(styles)))
         colors = style.get("colors", {})

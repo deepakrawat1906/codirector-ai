@@ -8,6 +8,7 @@ unavailable (e.g. a CI runner without it).
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -230,6 +231,29 @@ def test_render_excludes_cut_segments(tmp_path):
     # only the two keep spans remain -> ~4s, not 6s
     assert report["output_duration_sec"] is not None
     assert abs(report["output_duration_sec"] - 4.0) < 0.6
+
+
+@pytest.mark.skipif(not ffmpeg_available(), reason="ffmpeg not installed")
+def test_render_resolves_relative_source_with_spaces(tmp_path):
+    """Regression: a relative source path with spaces in its name must render.
+
+    The UI hands ``render()`` a relative ``temp/<upload name>`` path, and ffmpeg
+    runs with ``cwd=work_dir``; the executor has to resolve the source to an
+    absolute path (and pass it as a single argv element) or ffmpeg reports
+    "No such file or directory".
+    """
+    clip = _make_clip(tmp_path, seconds=2)
+    spaced = tmp_path / "my clip with spaces.mp4"
+    clip.replace(spaced)
+    rel_source = os.path.relpath(spaced)  # relative to the repo root cwd
+    assert " " in rel_source
+
+    plan = _plan({"start": 0.0, "end": 2.0, "action": "keep"})
+    ex = RenderExecutor(work_dir=tmp_path / "work")
+    report = ex.render(plan, rel_source, output_path=tmp_path / "out.mp4")
+
+    out = Path(report["output_path"])
+    assert out.exists() and out.stat().st_size > 1000
 
 
 @pytest.mark.skipif(not ffmpeg_available(), reason="ffmpeg not installed")
