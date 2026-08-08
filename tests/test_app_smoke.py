@@ -10,6 +10,7 @@ one test never leak into another.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -27,14 +28,40 @@ def app():
     return at
 
 
-def test_app_renders_all_five_tabs(app):
+def test_app_renders_all_six_tabs(app):
     tabs = [t.label for t in app.tabs]
-    assert len(tabs) == 5
+    assert len(tabs) == 6
     assert "🖊️ Script Generator" in tabs
     assert "📹 Raw Video & Analysis" in tabs
     assert "✂️ AI Cut Manifest & Timeline" in tabs
     assert "💬 Captions & Style Preview" in tabs
     assert "🎞️ Render & Export" in tabs
+    assert "📦 Batch & Feedback" in tabs
+
+
+def test_batch_and_feedback_tab_renders(app):
+    assert not app.exception
+    assert any("📦 Batch & Feedback" in s.value for s in app.subheader)
+
+
+def test_manifest_bulk_override_logs_feedback(tmp_path, monkeypatch):
+    # Redirect the feedback store so this test never writes the real data file.
+    monkeypatch.setattr("core.feedback.DEFAULT_FEEDBACK_PATH", tmp_path / "feedback.json")
+    at = AppTest.from_file(str(APP_PATH), default_timeout=120)
+    at.run()
+    assert not at.exception
+    plan = at.session_state["edit_plan"]
+    assert plan is not None and len(plan.timeline) >= 1
+
+    cut_btn = next(b for b in at.button if b.label == "All Cut")
+    cut_btn.click()
+    at.run()
+    assert not at.exception, f"bulk override failed: {at.exception}"
+
+    payload = json.loads((tmp_path / "feedback.json").read_text(encoding="utf-8"))
+    assert len(payload) >= 1
+    assert all(entry["type"] == "override" for entry in payload)
+    assert all(entry["new_action"] == "cut" for entry in payload)
 
 
 def test_header_present(app):

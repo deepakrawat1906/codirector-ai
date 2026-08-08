@@ -235,3 +235,25 @@ class EditJob(BaseModel):
     status: JobStatus = Field(default="pending")
     created_at: datetime = Field(default_factory=datetime.now)
     finished_at: datetime | None = None
+    output_path: str | None = Field(default=None, description="Rendered file when the job completes")
+    error: str | None = Field(default=None, description="Failure detail when the job fails")
+
+
+class FeedbackEntry(BaseModel):
+    """One logged manual override of an AI cut decision (Phase 6).
+
+    Stored in data/feedback.json and summarized into prompt rules so the Ollama
+    edit engine learns which of its decisions the user rejects.
+    """
+
+    type: Literal["override", "accept"] = Field(default="override")
+    video_title: str
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    original_action: CutAction
+    new_action: CutAction
+    original_speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    new_speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    reasoning: str = Field(default="", description="The AI's stated reason for the overridden segment")
+    profile: str = Field(default="")
+    created_at: datetime = Field(default_factory=datetime.now)
