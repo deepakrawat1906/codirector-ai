@@ -136,7 +136,8 @@ def build_edit_decision_prompt(
     if quality_flags:
         vision_lines.append("QUALITY FLAGS:")
         vision_lines.extend(f"- {line}" for line in quality_flags)
-    vision_block = f"VISION CONTEXT:\n{'\n'.join(vision_lines)}\n\n" if vision_lines else ""
+    vision_section = "\n".join(vision_lines)
+    vision_block = f"VISION CONTEXT:\n{vision_section}\n\n" if vision_lines else ""
     return f"""\
 VIDEO: {video_title}
 EDITING PROFILE: {profile_name}
