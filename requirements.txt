@@ -11,3 +11,4 @@ scenedetect>=0.6.4
 opencv-python>=4.8.0
 transformers>=4.36.0
 ultralytics>=8.0.0
+mediapipe>=0.10.0
