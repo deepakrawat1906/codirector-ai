@@ -121,6 +121,30 @@ def test_audio_analysis_flow_with_mock(app):
     assert len(analysis.transcript) == 5
 
 
+def test_run_vision_analysis_flow(app):
+    # Upload a tiny clip, tick "Force mock vision" (no CLIP/YOLO model work),
+    # and run the Phase 5 vision trigger from Tab 2. Scene/quality stages fall
+    # back gracefully because the fake payload has no decodable frames.
+    app.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    app.run()
+
+    mock_box = next(c for c in app.checkbox if "mock vision" in c.label.lower())
+    mock_box.check()
+    app.run()
+
+    run_btn = next(b for b in app.button if b.label == "👁️ Run Vision Analysis")
+    run_btn.click()
+    app.run()
+
+    assert not app.exception, f"vision analysis failed: {app.exception}"
+    vision = app.session_state["vision_analysis"]
+    assert vision is not None
+    assert vision.video_title == "tone.mp4"
+    assert vision.source == "mock"
+    assert vision.scene_tags == ["indoor scene", "talking head"]
+    assert vision.objects == ["person"]
+
+
 def test_generate_ai_cut_plan_button():
     # "Generate AI Cut Plan" builds an EditPlan from the (mock) analysis via the
     # editing engine. We tick "Force rule-based plan" so the test is deterministic

@@ -173,6 +173,51 @@ class AudioAnalysis(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Vision analysis (Phase 5 — scenes, quality, CLIP/YOLO)
+# ---------------------------------------------------------------------------
+
+
+class QualityMetrics(BaseModel):
+    """OpenCV-derived quality scores for one time span of the video.
+
+    ``blur_score`` is the variance of the Laplacian (higher = sharper),
+    ``shake_score`` the mean frame-to-frame motion (higher = shakier), and
+    ``exposure_score`` a 0–1 score where 0.5 is an ideal exposure.
+    """
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    blur_score: float = Field(default=0.0, ge=0)
+    shake_score: float = Field(default=0.0, ge=0)
+    exposure_score: float = Field(default=0.0, ge=0, le=1)
+    is_blurry: bool = Field(default=False)
+    has_shake: bool = Field(default=False)
+    exposure_bad: bool = Field(default=False)
+
+    @property
+    def flags(self) -> list[str]:
+        """Human-readable flag names for display / prompt injection."""
+        return [name for name, on in (("blurry", self.is_blurry), ("shaky", self.has_shake), ("exposure", self.exposure_bad)) if on]
+
+
+class VisionAnalysis(BaseModel):
+    """Combined Phase 5 visual enrichment for one video.
+
+    ``scene_boundaries`` are shot cut points (PySceneDetect or a deterministic
+    fallback), ``scene_tags`` CLIP zero-shot frame labels, ``objects`` YOLOv8
+    class labels, and ``quality`` per-span OpenCV metrics.
+    """
+
+    video_title: str
+    duration_sec: float = Field(default=0.0, ge=0)
+    scene_boundaries: list[float] = Field(default_factory=list, description="Shot cut points in seconds")
+    scene_tags: list[str] = Field(default_factory=list, description="CLIP zero-shot tags for sampled frames")
+    objects: list[str] = Field(default_factory=list, description="YOLOv8 object class labels")
+    quality: list[QualityMetrics] = Field(default_factory=list)
+    source: str = Field(default="vision", description="'real' when models ran, 'mock' on fallback")
+
+
+# ---------------------------------------------------------------------------
 # Job queue
 # ---------------------------------------------------------------------------
 

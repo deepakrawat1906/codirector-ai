@@ -97,7 +97,9 @@ RULES:
 - Cover the ENTIRE video; segments must be contiguous with no gaps or overlaps.
 - Respect the profile's min/max clip lengths, cut-on-silence and jump-cut rules.
 - Confidence < 0.5 means the engine is unsure; prefer "keep" in that case.
-- Keep every reasoning string SHORT (≤ 8 words). A verbose manifest is truncated."""
+- Keep every reasoning string SHORT (≤ 8 words). A verbose manifest is truncated.
+- Respect VISION CONTEXT when present: keep sharp, steady, well-exposed spans;
+  cut or speed through blurry/shaky/badly-exposed spans. Ignore when absent."""
 
 
 def build_edit_decision_prompt(
@@ -109,13 +111,32 @@ def build_edit_decision_prompt(
     high_energy_windows: list[tuple],
     shot_boundaries: list[float],
     past_feedback: str = "",
+    *,
+    scene_tags: list[str] | None = None,
+    detected_objects: list[str] | None = None,
+    quality_flags: list[str] | None = None,
 ) -> str:
-    """Build the user prompt for an edit-manifest request (Phase 3)."""
+    """Build the user prompt for an edit-manifest request (Phase 3).
+
+    ``scene_tags`` / ``detected_objects`` / ``quality_flags`` are the Phase 5
+    vision context; each ``quality_flags`` entry is pre-rendered text like
+    ``"blurry at [0.00-4.00]s"``. The VISION CONTEXT block is omitted entirely
+    when none is supplied so Phase 3 callers see an unchanged prompt.
+    """
     feedback_section = (
         f"\nLEARNED FEEDBACK RULES (respect these preferences):\n{past_feedback}\n"
         if past_feedback
         else ""
     )
+    vision_lines: list[str] = []
+    if scene_tags:
+        vision_lines.append(f"SCENE TAGS: {', '.join(scene_tags)}")
+    if detected_objects:
+        vision_lines.append(f"DETECTED OBJECTS: {', '.join(detected_objects)}")
+    if quality_flags:
+        vision_lines.append("QUALITY FLAGS:")
+        vision_lines.extend(f"- {line}" for line in quality_flags)
+    vision_block = f"VISION CONTEXT:\n{'\n'.join(vision_lines)}\n\n" if vision_lines else ""
     return f"""\
 VIDEO: {video_title}
 EDITING PROFILE: {profile_name}
@@ -124,7 +145,7 @@ PROFILE RULES: {profile_rules}
 SHOT BOUNDARIES (sec): {shot_boundaries}
 SILENCE REGIONS (start,end) sec: {silence_regions}
 HIGH-ENERGY WINDOWS (start,end) sec: {high_energy_windows}
-TRANSCRIPT:
+{vision_block}TRANSCRIPT:
 {transcript}
 {feedback_section}
 Produce the edit manifest JSON per the system prompt schema. Segment every \

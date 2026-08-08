@@ -16,8 +16,10 @@ from core.schema import (
     CutSegment,
     EditPlan,
     EnergyWindow,
+    QualityMetrics,
     SilenceRegion,
     TranscriptSegment,
+    VisionAnalysis,
 )
 from models.ollama_client import OllamaError
 
@@ -305,3 +307,70 @@ def test_engine_empty_timeline_from_llm_is_normalized():
     assert len(plan.timeline) == 1
     assert plan.timeline[0].start == 0.0
     assert plan.timeline[0].end == 40.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 vision context injection
+# ---------------------------------------------------------------------------
+
+
+def _vision() -> VisionAnalysis:
+    return VisionAnalysis(
+        video_title="clip.mp4",
+        duration_sec=40.0,
+        scene_boundaries=[4.0, 9.0, 17.0],
+        scene_tags=["talking head", "indoor scene"],
+        objects=["person", "laptop"],
+        quality=[
+            QualityMetrics(start=0.0, end=4.0, blur_score=30.0, is_blurry=True),
+            QualityMetrics(start=9.0, end=12.0, shake_score=8.0, has_shake=True),
+        ],
+        source="real",
+    )
+
+
+def test_engine_injects_vision_context_into_prompt():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis(), vision=_vision())
+    prompt = client.calls[0]["prompt"]
+    assert "VISION CONTEXT:" in prompt
+    assert "SCENE TAGS: talking head, indoor scene" in prompt
+    assert "DETECTED OBJECTS: person, laptop" in prompt
+    assert "QUALITY FLAGS:" in prompt
+    assert "blurry at [0.00-4.00]s" in prompt
+    assert "shaky at [9.00-12.00]s" in prompt
+
+
+def test_engine_prefers_vision_scene_boundaries():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis(), vision=_vision())
+    prompt = client.calls[0]["prompt"]
+    # Real scene cuts from PySceneDetect beat the synthesized downbeat proxy.
+    assert "SHOT BOUNDARIES (sec): [4.0, 9.0, 17.0]" in prompt
+
+
+def test_engine_explicit_shot_boundaries_win_over_vision():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis(), shot_boundaries=[2.0, 8.0], vision=_vision())
+    assert "SHOT BOUNDARIES (sec): [2.0, 8.0]" in client.calls[0]["prompt"]
+
+
+def test_engine_without_vision_omits_vision_block():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis())
+    prompt = client.calls[0]["prompt"]
+    assert "VISION CONTEXT:" not in prompt
+    assert "SCENE TAGS" not in prompt
+    assert "QUALITY FLAGS" not in prompt
