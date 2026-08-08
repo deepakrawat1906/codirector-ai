@@ -1,0 +1,615 @@
+"""CoDirector AI — Streamlit UI (Phase 1).
+
+Five tabs:
+  1. Script Generator   — idea -> Ollama -> structured script (mock fallback)
+  2. Raw Video & Analysis — upload, execution-mode toggle, HTML5 player
+  3. AI Cut Manifest & Timeline — interactive edit-plan table with overrides
+  4. Captions & Style Preview  — caption list + auto-positioning rules
+  5. Render & Export     — progress bar + output preview placeholder
+
+Run:  ``streamlit run app.py``   (or ``docker compose up``)
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+import yaml
+
+from core.schema import (
+    Caption,
+    CutSegment,
+    EditPlan,
+    ExecutionMode,
+    Script,
+)
+from core.script_generator import (
+    ScriptGenerator,
+    default_profile_key,
+    generate_mock_script,
+    get_profile_names,
+)
+from models.prompt_templates import SCRIPT_GENERATION_SYSTEM_PROMPT
+
+# ---------------------------------------------------------------------------
+# Page config & header
+# ---------------------------------------------------------------------------
+
+st.set_page_config(
+    page_title="CoDirector AI",
+    page_icon="🎬",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.title("🎬 CoDirector AI")
+st.caption("**Your Personal Video Co-Pilot** — local-first script writing, smart cutting & captions.")
+
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+
+
+def _init_state() -> None:
+    defaults = {
+        "script": None,
+        "last_idea": "",
+        "edit_plan": None,
+        "timeline_df": None,
+        "timeline_key": None,
+        "uploaded_video_name": None,
+        "execution_mode": "manual_approval",
+    }
+    for key, value in defaults.items():
+        st.session_state.setdefault(key, value)
+
+
+_init_state()
+
+# ---------------------------------------------------------------------------
+# Config / helpers
+# ---------------------------------------------------------------------------
+
+
+@st.cache_data(ttl=30)
+def _ollama_status() -> dict:
+    """Cache Ollama availability so the UI doesn't hammer the HTTP endpoint."""
+    generator = ScriptGenerator()
+    return {"available": generator.is_available(), "models": generator.list_models(), "host": generator.host}
+
+
+def _load_caption_styles() -> dict:
+    path = Path(__file__).resolve().parent / "config" / "caption_styles.yaml"
+    with path.open("r", encoding="utf-8") as fh:
+        return (yaml.safe_load(fh) or {}).get("styles", {})
+
+
+def _mode_label(mode: ExecutionMode) -> str:
+    return "Fully Automated" if mode == "fully_automated" else "Manual Approval"
+
+
+# ---------------------------------------------------------------------------
+# Mock data (offline fallbacks)
+# ---------------------------------------------------------------------------
+
+SAMPLE_IDEA = "tried a famous street food stall, got food poisoning, funny 24 hours of recovery"
+
+
+def _build_mock_captions() -> list[Caption]:
+    return [
+        Caption(start=0.2, end=3.5, text="The hook that changes everything", y_pos="center_lower", style_preset="shorts"),
+        Caption(start=6.5, end=13.8, text="Setting the scene", y_pos="bottom_safe", style_preset="cinematic"),
+        Caption(start=18.0, end=24.5, text="And then… it got worse", y_pos="upper_third", style_preset="bold"),
+        Caption(start=28.0, end=35.0, text="Subscribe for part 2 👀", y_pos="center_lower", style_preset="shorts"),
+    ]
+
+
+def _build_mock_edit_plan(video_title: str = "sample_vlog.mp4", mode: ExecutionMode = "manual_approval") -> EditPlan:
+    """Deterministic cut manifest so the Timeline tab renders without Ollama."""
+    segments = [
+        CutSegment(start=0.0, end=4.2, action="keep", reasoning="Strong hook — face centered, high audio energy", confidence_score=0.92),
+        CutSegment(start=4.2, end=6.5, action="cut", reasoning="2.3s of silence after the hook — dead air", confidence_score=0.88),
+        CutSegment(start=6.5, end=14.0, action="keep", reasoning="Exposition, steady pacing, clean shot", confidence_score=0.81),
+        CutSegment(start=14.0, end=18.0, action="speed_up", speed_factor=1.8, reasoning="Repetitive setup — compress to keep momentum", confidence_score=0.76),
+        CutSegment(start=18.0, end=25.0, action="keep", reasoning="Main story beat, talking head, good light", confidence_score=0.85),
+        CutSegment(start=25.0, end=28.0, action="zoom_in", speed_factor=0.75, reasoning="Climax moment — slow zoom for dramatic emphasis", confidence_score=0.79),
+        CutSegment(start=28.0, end=36.0, action="keep", reasoning="Payoff + CTA, music swell, face framed right", confidence_score=0.90),
+    ]
+    return EditPlan(
+        video_title=video_title,
+        target_pacing="moderate",
+        timeline=segments,
+        suggested_music_bpm=90,
+        execution_mode=mode,
+    )
+
+
+def _plan_to_dataframe(plan: EditPlan) -> pd.DataFrame:
+    rows = []
+    for i, seg in enumerate(plan.timeline):
+        rows.append(
+            {
+                "#": i,
+                "start (s)": seg.start,
+                "end (s)": seg.end,
+                "action": seg.action,
+                "speed_factor": seg.speed_factor,
+                "reasoning": seg.reasoning,
+                "confidence": seg.confidence_score,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _dataframe_to_plan(df: pd.DataFrame, plan: EditPlan) -> EditPlan:
+    timeline = [
+        CutSegment(
+            start=float(row["start (s)"]),
+            end=float(row["end (s)"]),
+            action=str(row["action"]),
+            speed_factor=float(row.get("speed_factor", 1.0) or 1.0),
+            reasoning=str(row.get("reasoning", "")),
+            confidence_score=float(row.get("confidence", 1.0) or 1.0),
+        )
+        for _, row in df.iterrows()
+    ]
+    return plan.model_copy(update={"timeline": timeline})
+
+
+# ---------------------------------------------------------------------------
+# Tab 1 — Script Generator
+# ---------------------------------------------------------------------------
+
+
+def render_script_tab() -> None:
+    st.subheader("🖊️ Script Generator")
+    st.caption("Type a rough idea and CoDirector AI expands it into a full script with hooks, chapters and b-roll.")
+
+    status = _ollama_status()
+    if status["available"]:
+        st.success(f"✅ Ollama online at `{status['host']}` — models: {', '.join(status['models']) or 'none pulled yet'}")
+    else:
+        st.warning(f"⚡ Ollama offline at `{status['host']}` — falling back to **mock script data**.")
+
+    col_idea, col_opts = st.columns([3, 1])
+    with col_idea:
+        idea = st.text_area(
+            "Your idea",
+            value=st.session_state.get("last_idea") or "",
+            placeholder="e.g. " + SAMPLE_IDEA,
+            height=110,
+        )
+    with col_opts:
+        video_type = st.radio(
+            "Target format",
+            options=["vlog_10_15min", "shorts_1_2min", "cinematic"],
+            index=0,
+            format_func={
+                "vlog_10_15min": "Vlog (10–15 min)",
+                "shorts_1_2min": "Short / Reel (1–2 min)",
+                "cinematic": "Cinematic",
+            }.get,
+        )
+        profile_key = st.selectbox("Editing profile", options=get_profile_names(), index=get_profile_names().index(default_profile_key()) if default_profile_key() in get_profile_names() else 0)
+        force_mock = st.checkbox("Force mock data (no Ollama)", value=not status["available"])
+
+    btn_gen, btn_sample = st.columns(2)
+    with btn_gen:
+        generate = st.button("✨ Generate Script", type="primary", use_container_width=True)
+    with btn_sample:
+        st.button("Load sample idea", use_container_width=True, on_click=lambda: st.session_state.update(last_idea=SAMPLE_IDEA))
+
+    if generate:
+        if not idea.strip():
+            st.error("Please enter an idea first.")
+            return
+        st.session_state["last_idea"] = idea.strip()
+        with st.spinner("Generating script… (or building mock)"):
+            generator = ScriptGenerator()
+            if force_mock:
+                script = generate_mock_script(idea.strip(), video_type, profile_key)
+            else:
+                script = generator.generate_script(idea.strip(), video_type, profile_key)
+            if getattr(generator, "last_error", None):
+                st.info(generator.last_error)
+        st.session_state["script"] = script
+        st.session_state["timeline_df"] = None  # invalidate timeline cache
+
+    script: Script | None = st.session_state.get("script")
+    if script is None:
+        st.info("👈 Enter an idea and hit **Generate Script** to see the breakdown.")
+        return
+
+    st.divider()
+    st.markdown(f"### 🎞️ {script.title}")
+    meta = {
+        "Format": script.target_video_type,
+        "Sections": len(script.sections),
+        "Total duration (est.)": f"{sum(s.estimated_duration_sec for s in script.sections):.0f} sec",
+    }
+    for k, v in meta.items():
+        st.markdown(f"**{k}:** {v}")
+
+    st.markdown("#### Chapter breakdown")
+    for idx, section in enumerate(script.sections, start=1):
+        with st.expander(
+            f"**{idx}. {section.section_type.upper()}** — {section.title}  "
+            f"`{section.estimated_duration_sec:.0f}s` · 🎭 {section.emotional_beat}",
+            expanded=idx == 1,
+        ):
+            st.write(section.spoken_text)
+            if section.b_roll_suggestions:
+                st.markdown("**B-Roll ideas:**")
+                st.markdown(
+                    "".join(f"&nbsp;&nbsp;🎥 {b}<br>" for b in section.b_roll_suggestions),
+                    unsafe_allow_html=True,
+                )
+
+    st.divider()
+    col_full, col_dl = st.columns([3, 1])
+    with col_full, st.expander("📜 Full narration (copy-paste)"):
+        st.text_area("full_text", script.full_text, height=220, label_visibility="collapsed")
+    with col_dl:
+        st.download_button(
+            "⬇️ Download script.json",
+            data=script.model_dump_json(indent=2),
+            file_name="script.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+
+    with st.expander("🤖 System prompt used (Phase 1 template)"):
+        st.code(SCRIPT_GENERATION_SYSTEM_PROMPT, language="markdown")
+
+
+# ---------------------------------------------------------------------------
+# Tab 2 — Raw Video & Analysis
+# ---------------------------------------------------------------------------
+
+
+def render_analysis_tab() -> None:
+    st.subheader("📹 Raw Video & Analysis")
+    st.caption("Upload footage, choose an execution mode, and preview it in a raw HTML5 player.")
+
+    uploaded = st.file_uploader(
+        "Drop a video file",
+        type=["mp4", "mov", "avi", "mkv", "m4v", "webm"],
+        help="Analysis pipeline (Whisper, Librosa, PySceneDetect, CLIP, YOLOv8) lands in Phases 2–5.",
+    )
+
+    mode_label = st.radio(
+        "Execution mode",
+        options=["Manual Approval", "Fully Automated"],
+        index=0,
+        horizontal=True,
+        help="Manual: approve cuts in the Timeline tab before render. Automated: queue for batch render.",
+    )
+    execution_mode: ExecutionMode = "fully_automated" if mode_label == "Fully Automated" else "manual_approval"
+    st.session_state["execution_mode"] = execution_mode
+
+    if uploaded is not None:
+        st.session_state["uploaded_video_name"] = uploaded.name
+        video_path = Path("temp") / uploaded.name
+        video_path.parent.mkdir(parents=True, exist_ok=True)
+        video_path.write_bytes(uploaded.getbuffer())
+
+        st.video(str(video_path))
+        st.caption(f"Saved to `{video_path}` for the Phase 2–5 analysis engines.")
+
+        col_run, col_plan = st.columns(2)
+        with col_run:
+            st.button(
+                "🔍 Run Audio Analysis (Phase 2)",
+                disabled=True,
+                use_container_width=True,
+                help="Whisper transcription + Librosa BPM/energy — implemented in Phase 2.",
+            )
+        with col_plan:
+            if st.button("⚡ Load mock cut manifest", use_container_width=True):
+                st.session_state["edit_plan"] = _build_mock_edit_plan(
+                    video_title=uploaded.name, mode=execution_mode
+                )
+                st.session_state["timeline_df"] = None
+                st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
+    else:
+        st.info("No video uploaded yet. Upload a clip to preview it and stage the analysis pipeline.")
+        if st.button("Load sample mock manifest without video", use_container_width=True):
+            st.session_state["edit_plan"] = _build_mock_edit_plan(mode=execution_mode)
+            st.session_state["timeline_df"] = None
+            st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
+
+
+# ---------------------------------------------------------------------------
+# Tab 3 — AI Cut Manifest & Timeline
+# ---------------------------------------------------------------------------
+
+
+def render_manifest_tab() -> None:
+    st.subheader("✂️ AI Cut Manifest & Timeline")
+    st.caption("Review the deterministic edit plan. Override any segment's action or speed; changes persist in-session.")
+
+    plan: EditPlan | None = st.session_state.get("edit_plan")
+    if plan is None:
+        plan = _build_mock_edit_plan(mode=st.session_state["execution_mode"])
+        st.session_state["edit_plan"] = plan
+
+    plan_key = id(plan)
+    if st.session_state.get("timeline_df") is None or st.session_state.get("timeline_key") != plan_key:
+        st.session_state["timeline_df"] = _plan_to_dataframe(plan)
+        st.session_state["timeline_key"] = plan_key
+
+    col_meta, col_mode, col_bpm = st.columns(3)
+    col_meta.metric("Video", plan.video_title)
+    col_mode.metric("Execution mode", _mode_label(plan.execution_mode))
+    col_bpm.metric("Suggested music BPM", plan.suggested_music_bpm)
+
+    total_in = sum(seg.duration for seg in plan.timeline)
+    kept = sum(seg.duration for seg in plan.timeline if seg.action == "keep")
+    st.caption(
+        f"Input **{total_in:.1f}s** → kept **{kept:.1f}s** ("
+        f"{total_in - kept:.1f}s removed/compressed) · {len(plan.timeline)} segments"
+    )
+
+    df = st.session_state["timeline_df"]
+    edited = st.data_editor(
+        df,
+        key="timeline_editor",
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        column_config={
+            "#": st.column_config.NumberColumn("#", disabled=True, width="small"),
+            "start (s)": st.column_config.NumberColumn("start (s)", disabled=True, width="small"),
+            "end (s)": st.column_config.NumberColumn("end (s)", disabled=True, width="small"),
+            "action": st.column_config.SelectboxColumn(
+                "action",
+                options=["keep", "cut", "speed_up", "zoom_in"],
+                width="small",
+                help="Override: Keep | Cut | Speed Up | Zoom In",
+            ),
+            "speed_factor": st.column_config.NumberColumn(
+                "speed",
+                min_value=0.25,
+                max_value=4.0,
+                step=0.25,
+                help="1.0 normal · >1 faster · <1 slow-mo",
+            ),
+            "confidence": st.column_config.ProgressColumn("confidence", min_value=0.0, max_value=1.0, width="small"),
+            "reasoning": st.column_config.TextColumn("reasoning", help="Why the engine chose this"),
+        },
+    )
+
+    if edited is not None:
+        st.session_state["timeline_df"] = edited
+        updated = _dataframe_to_plan(edited, plan)
+        if updated != plan:
+            st.session_state["edit_plan"] = updated
+            st.toast("Timeline updated ✓", icon="✂️")
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    bulk = {
+        col1: ("All Keep", "keep"),
+        col2: ("All Cut", "cut"),
+        col3: ("All Speed Up", "speed_up"),
+        col4: ("All Zoom In", "zoom_in"),
+        col5: ("Reset Mock", None),
+    }
+    for col, (label, action) in bulk.items():
+        with col:
+            if st.button(label, use_container_width=True):
+                if action is None:
+                    st.session_state["edit_plan"] = _build_mock_edit_plan(
+                        video_title=plan.video_title, mode=plan.execution_mode
+                    )
+                else:
+                    current = st.session_state["edit_plan"]
+                    timeline = [
+                        seg.model_copy(update={"action": action, "speed_factor": 1.8 if action == "speed_up" else 0.75 if action == "zoom_in" else seg.speed_factor})
+                        for seg in current.timeline
+                    ]
+                    st.session_state["edit_plan"] = current.model_copy(update={"timeline": timeline})
+                st.session_state["timeline_df"] = None
+                st.rerun()
+
+    st.divider()
+    st.download_button(
+        "⬇️ Export edit_plan.json",
+        data=st.session_state["edit_plan"].model_dump_json(indent=2),
+        file_name="edit_plan.json",
+        mime="application/json",
+        key="dl_plan",
+    )
+
+    with st.expander("ℹ️ About this manifest"):
+        st.markdown(
+            "The `EditPlan` is produced deterministically by the **Ollama edit-decision "
+            "engine** (Phase 3) from transcripts, energy arrays and shot boundaries — "
+            "or from mock fallback data while offline. Manual overrides here are logged "
+            "to `data/feedback.json` in Phase 6 to train future decisions."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tab 4 — Captions & Style Preview
+# ---------------------------------------------------------------------------
+
+
+def render_captions_tab() -> None:
+    st.subheader("💬 Captions & Style Preview")
+    st.caption("Timed captions with auto-positioning safe zones. Face-collision avoidance arrives with MediaPipe in Phase 3.5.")
+
+    styles = _load_caption_styles()
+    captions = _build_mock_captions()
+
+    if st.button("♻️ Regenerate mock captions", use_container_width=False):
+        st.session_state["captions"] = _build_mock_captions()
+    captions = st.session_state.get("captions") or captions
+
+    col_list, col_style = st.columns([2, 1], gap="large")
+
+    with col_list:
+        st.markdown("#### Caption list")
+        caption_data = [
+            {
+                "start (s)": c.start,
+                "end (s)": c.end,
+                "text": c.text,
+                "x": c.x_pos,
+                "y": c.y_pos,
+                "style": c.style_preset,
+            }
+            for c in captions
+        ]
+        st.dataframe(pd.DataFrame(caption_data), hide_index=True, use_container_width=True)
+
+        st.markdown("#### Auto-positioning rules")
+        for style_key, style in styles.items():
+            pos = style.get("auto_positioning", {})
+            with st.expander(f"**{style_key}** — {pos.get('x','center')}/{pos.get('y','bottom_safe')}"):
+                st.json(
+                    {
+                        "safe_zones": pos.get("safe_zones", {}),
+                        "avoid_faces": pos.get("avoid_faces", True),
+                        "face_buffer_px": pos.get("face_buffer_px", 40),
+                        "effects": style.get("effects", {}),
+                        "colors": style.get("colors", {}),
+                    }
+                )
+
+    with col_style:
+        st.markdown("#### Live preview")
+        selected_style = st.selectbox("Style preset", options=list(styles.keys()), index=0)
+        preview_text = st.text_input("Caption text", value=captions[0].text if captions else "Hello world!")
+        style = styles.get(selected_style, next(iter(styles)))
+        colors = style.get("colors", {})
+        effects = style.get("effects", {})
+        primary = colors.get("primary", "#FFFFFF")
+        outline = colors.get("outline", "#000000")
+        shadow = colors.get("shadow", "rgba(0,0,0,0.75)")
+        size = style.get("font", {}).get("size_px", 72)
+        weight = style.get("font", {}).get("weight", 600)
+        animation = effects.get("animation", "fade")
+
+        animation_css = {
+            "fade": "@keyframes capfade {from{opacity:0} to{opacity:1}}",
+            "pop": "@keyframes cappop {0%{transform:scale(.85);opacity:0} 100%{transform:scale(1);opacity:1}}",
+            "slide": "@keyframes capsld {from{transform:translateY(20px);opacity:0} to{transform:translateY(0);opacity:1}}",
+        }.get(animation, "")
+
+        preview_html = f"""
+        <style>{animation_css}</style>
+        <div style="position:relative;width:100%;aspect-ratio:16/9;border-radius:12px;
+                    background:linear-gradient(135deg,#1a1a2e 0%,#16213e 45%,#0f3460 100%);
+                    display:flex;align-items:center;justify-content:center;overflow:hidden;">
+          <div style="position:absolute;inset:0;background:radial-gradient(circle at 30% 20%,
+                       rgba(255,255,255,0.08), transparent 60%);"></div>
+          <div style="text-align:center;padding:0 6%;animation:{animation} 0.5s ease both;">
+            <span style="font-family:{style.get('font',{}).get('family','sans-serif')},sans-serif;
+                         font-size:{size}px;font-weight:{weight};color:{primary};
+                         -webkit-text-stroke:1px {outline};text-shadow:2px 2px 0 {outline},
+                         0 4px 12px {shadow};">
+              {preview_text}
+            </span>
+          </div>
+          <div style="position:absolute;bottom:8px;right:12px;color:rgba(255,255,255,0.45);
+                      font-size:12px;font-family:monospace;">style: {selected_style} · {animation}</div>
+        </div>
+        """
+        st.markdown(preview_html, unsafe_allow_html=True)
+        st.caption("Preview approximates the letterbox safe-zone; real positioning is computed per-frame by MediaPipe.")
+
+        st.markdown("#### Style details")
+        st.json(style)
+
+
+# ---------------------------------------------------------------------------
+# Tab 5 — Render & Export
+# ---------------------------------------------------------------------------
+
+
+def render_render_tab() -> None:
+    st.subheader("🎞️ Render & Export")
+    st.caption("FFmpeg executor (Phase 4) turns the approved EditPlan into a rendered video. This tab demos the pipeline.")
+
+    plan: EditPlan | None = st.session_state.get("edit_plan")
+    video_name = plan.video_title if plan else "—"
+
+    col_in, col_out, col_mode = st.columns(3)
+    col_in.metric("Input", video_name)
+    col_out.metric("Suggested BPM", plan.suggested_music_bpm if plan else "—")
+    col_mode.metric("Execution mode", _mode_label(plan.execution_mode) if plan else "—")
+
+    st.markdown("#### Render progress")
+    progress = st.progress(0.0, text="Idle — press **Simulate Render**")
+    status_text = st.empty()
+
+    if st.button("▶️ Simulate Render (Phase 1 demo)", type="primary"):
+        for pct in range(0, 101, 5):
+            progress.progress(pct / 100, text=f"Rendering {pct}%")
+            status_text.caption(
+                {
+                    "analyzing": "Transcribing + beat-mapping…",
+                    "cutting": "Slicing segments & speed-ramping…",
+                    "captions": "Overlaying captions (ASS burn-in)…",
+                    "muxing": "Concatenating & muxing audio…",
+                }.get("muxing", "FFmpeg executor running…")
+            )
+            time.sleep(0.06)
+        progress.progress(1.0, text="Done")
+        st.success("✅ Render complete (simulated). The FFmpeg executor arrives in **Phase 4**.")
+        st.balloons()
+
+    st.markdown("#### Output preview")
+    with st.container(border=True):
+        st.markdown(
+            "🎬 *Final video preview placeholder* — rendered clips will appear here, "
+            "alongside the caption overlay and beat-synced soundtrack."
+        )
+
+    if st.button("Clear session state", use_container_width=False):
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
+
+with st.sidebar:
+    st.header("🎬 CoDirector AI")
+    st.caption("Local-first AI video co-pilot")
+    st.divider()
+    st.markdown("**Phase 1 modules**")
+    st.markdown("- `core/schema.py` — Pydantic models")
+    st.markdown("- `core/script_generator.py` — Ollama + mock fallback")
+    st.markdown("- `models/prompt_templates.py` — LLM prompts")
+    st.markdown("- `config/*.yaml` — profiles & caption styles")
+    st.divider()
+    st.markdown(
+        "**Up next:** Phase 2 audio (Whisper + Librosa) · Phase 3 edit engine · "
+        "Phase 3.5 captions (MediaPipe) · Phase 4 FFmpeg render · Phase 5 vision · "
+        "Phase 6 feedback + queue."
+    )
+
+# ---------------------------------------------------------------------------
+# Tabs
+# ---------------------------------------------------------------------------
+
+tab_script, tab_analysis, tab_manifest, tab_captions, tab_render = st.tabs(
+    ["🖊️ Script Generator", "📹 Raw Video & Analysis", "✂️ AI Cut Manifest & Timeline", "💬 Captions & Style Preview", "🎞️ Render & Export"]
+)
+
+with tab_script:
+    render_script_tab()
+with tab_analysis:
+    render_analysis_tab()
+with tab_manifest:
+    render_manifest_tab()
+with tab_captions:
+    render_captions_tab()
+with tab_render:
+    render_render_tab()

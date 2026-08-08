@@ -12,8 +12,12 @@ on:
       - 'main'
   workflow_dispatch:
 
+env:
+  PYTHON_VERSION: '3.10'
+  REGISTRY: ghcr.io
+
 jobs:
-  test:
+  lint-and-test:
     name: Lint & Unit Tests (Dev Check)
     runs-on: ubuntu-latest
     steps:
@@ -22,75 +26,71 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
 
       - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install pytest ruff
+          pip install -r requirements.txt
 
-      - name: Code Linting
-        run: ruff check . || true
+      - name: Code Linting (ruff)
+        run: ruff check .
 
       - name: Run Pytest
-        run: pytest --ignore=temp/ || true
+        run: pytest -v --ignore=temp/
 
   build-and-push-uat:
-    name: Build & Deploy UAT Image
-    needs: test
+    name: Build & Deploy UAT Image (:uat)
+    needs: lint-and-test
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
     steps:
       - uses: actions/checkout@v4
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and Push UAT Image
+      - name: Build & Push UAT Image
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository }}:uat
+          tags: ${{ env.REGISTRY }}/${{ github.repository }}:uat
 
   build-and-push-prod:
-    name: Build & Deploy Production Image
-    needs: test
+    name: Build & Deploy Production Image (:latest)
+    needs: lint-and-test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
     steps:
       - uses: actions/checkout@v4
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and Push Production Image
+      - name: Build & Push Production Image
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ github.repository }}:latest
+            ${{ env.REGISTRY }}/${{ github.repository }}:${{ github.sha }}

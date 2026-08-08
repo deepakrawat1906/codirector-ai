@@ -1,5 +1,9 @@
 version: '3.8'
 
+# CoDirector AI — local orchestration
+#   Streamlit app (built from ./Dockerfile) + Ollama LLM service.
+#   Run:  docker compose up --build   ->  http://localhost:8501
+
 services:
   ollama:
     image: ollama/ollama:latest
@@ -8,6 +12,12 @@ services:
       - "11434:11434"
     volumes:
       - ollama_storage:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   codirector-app:
@@ -16,13 +26,15 @@ services:
     ports:
       - "8501:8501"
     environment:
+      # Inside the compose network, Ollama is reachable by service name
       - OLLAMA_HOST=http://ollama:11434
     volumes:
       - ./temp:/app/temp
       - ./outputs:/app/outputs
       - ./data:/app/data
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
