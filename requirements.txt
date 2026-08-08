@@ -7,3 +7,7 @@ ruff>=0.1.0
 requests>=2.31.0
 openai-whisper>=20231117
 librosa>=0.10.0
+scenedetect>=0.6.4
+opencv-python>=4.8.0
+transformers>=4.36.0
+ultralytics>=8.0.0

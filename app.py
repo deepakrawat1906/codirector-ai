@@ -29,6 +29,8 @@ from core.audio_analyzer import (
 from core.editing_engine import EditingEngine
 from core.executor import RenderError, RenderExecutor
 from core.profiles import default_profile_key, get_profile_names
+from core.quality_analyzer import QualityAnalyzer
+from core.scene_detector import SceneDetector
 from core.schema import (
     AudioAnalysis,
     Caption,
@@ -36,8 +38,10 @@ from core.schema import (
     EditPlan,
     ExecutionMode,
     Script,
+    VisionAnalysis,
 )
 from core.script_generator import ScriptGenerator, generate_mock_script
+from core.vision_analyzer import VisionAnalyzer
 from models.prompt_templates import SCRIPT_GENERATION_SYSTEM_PROMPT
 
 # ---------------------------------------------------------------------------
@@ -69,6 +73,7 @@ def _init_state() -> None:
         "uploaded_video_name": None,
         "execution_mode": "manual_approval",
         "audio_analysis": None,
+        "vision_analysis": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -321,6 +326,53 @@ def render_audio_analysis_results(analysis: AudioAnalysis) -> None:
     st.caption("Beat/downbeat grids feed the Phase 3 edit engine for beat-synced cut snapping.")
 
 
+def render_vision_analysis_results(vision: VisionAnalysis) -> None:
+    """Render a completed VisionAnalysis in Tab 2 (scenes, tags, objects, quality)."""
+    source = "🟢 real (PySceneDetect + OpenCV + CLIP + YOLOv8)" if vision.source == "real" else "🟡 mock fallback"
+    st.caption(f"Vision source: {source} · duration **{vision.duration_sec:.1f}s**")
+
+    col_scenes, col_tags, col_objects, col_bad = st.columns(4)
+    col_scenes.metric("Scene cuts", len(vision.scene_boundaries))
+    col_tags.metric("Scene tags", ", ".join(vision.scene_tags) or "—")
+    col_objects.metric("Objects", ", ".join(vision.objects) or "—")
+    bad = [m for m in vision.quality if m.flags]
+    col_bad.metric("Problem spans", len(bad))
+
+    if vision.scene_boundaries:
+        st.markdown("#### 🎬 Scene boundaries")
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "#": range(1, len(vision.scene_boundaries) + 1),
+                    "cut at (s)": vision.scene_boundaries,
+                }
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    with st.expander("🔍 Quality flags (blur / shake / exposure)", expanded=bool(bad)):
+        if vision.quality:
+            rows = []
+            for m in vision.quality:
+                rows.append(
+                    {
+                        "start (s)": m.start,
+                        "end (s)": m.end,
+                        "blur": m.blur_score,
+                        "shake": m.shake_score,
+                        "exposure": m.exposure_score,
+                        "flags": ", ".join(m.flags) or "ok",
+                    }
+                )
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            st.caption("`blur` = Laplacian variance (higher = sharper) · `shake` = mean frame motion · `exposure` = 0–1 (0.5 ideal).")
+        else:
+            st.info("No quality metrics computed.")
+
+    st.caption("Scene cuts, tags and quality flags are injected into the AI cut-plan prompt (Phase 5).")
+
+
 # ---------------------------------------------------------------------------
 # Tab 1 — Script Generator
 # ---------------------------------------------------------------------------
@@ -477,13 +529,19 @@ def render_analysis_tab() -> None:
                 "Audio analysis will fall back to **mock data** until they're installed."
             )
 
-        col_run, col_plan, col_edit = st.columns(3)
+        col_run, col_vision, col_plan, col_edit = st.columns(4)
         with col_run:
             run_analysis = st.button(
                 "🔍 Run Audio Analysis",
                 type="primary",
                 use_container_width=True,
                 help="Whisper transcription + Librosa BPM/energy/beat-grid.",
+            )
+        with col_vision:
+            run_vision = st.button(
+                "👁️ Run Vision Analysis",
+                use_container_width=True,
+                help="PySceneDetect cuts + OpenCV quality + CLIP tags + YOLOv8 objects.",
             )
         with col_plan:
             if st.button("⚡ Load mock cut manifest", use_container_width=True):
@@ -519,6 +577,12 @@ def render_analysis_tab() -> None:
             help="Skip model inference and use deterministic mock audio data.",
         )
 
+        force_mock_vision = st.checkbox(
+            "Force mock vision (instant, no CLIP/YOLO)",
+            value=False,
+            help="Skip CLIP/YOLO model inference and use deterministic mock scene context.",
+        )
+
         if run_analysis:
             if force_mock_audio:
                 st.session_state["audio_analysis"] = generate_mock_audio_analysis(uploaded.name)
@@ -530,10 +594,40 @@ def render_analysis_tab() -> None:
                 if analyzer.last_error:
                     st.info(analyzer.last_error)
 
+        if run_vision:
+            with st.spinner("Analyzing vision — scene cuts + OpenCV quality + CLIP tags + YOLOv8 (or mock)…"):
+                known = st.session_state.get("audio_analysis")
+                duration = known.duration_sec if known is not None and known.video_title == uploaded.name else None
+                va = VisionAnalyzer()
+                if force_mock_vision:
+                    # Skip every real stage — instant, deterministic preview.
+                    vision = va.analyze(video_path, duration_sec=duration, force_mock=True)
+                else:
+                    detector = SceneDetector()
+                    boundaries = detector.detect(video_path, duration_sec=duration)
+                    qa = QualityAnalyzer()
+                    quality = qa.analyze(video_path)
+                    vision = va.analyze(
+                        video_path,
+                        duration_sec=duration,
+                        scene_boundaries=boundaries,
+                        quality=quality,
+                    )
+                    errors = [e for e in (detector.last_error, qa.last_error, va.last_error) if e]
+                    if errors:
+                        st.info(" | ".join(errors))
+            st.session_state["vision_analysis"] = vision
+            st.success(
+                f"Vision context ready — {len(vision.scene_boundaries)} scene cuts, "
+                f"{len(vision.scene_tags)} tags, {len(vision.objects)} objects."
+            )
+
         if gen_cut_plan:
             analysis_for_plan = st.session_state.get("audio_analysis")
             if analysis_for_plan is None or analysis_for_plan.video_title != uploaded.name:
                 analysis_for_plan = generate_mock_audio_analysis(uploaded.name)
+            known_vision = st.session_state.get("vision_analysis")
+            vision_for_plan = known_vision if known_vision is not None and known_vision.video_title == uploaded.name else None
             engine = EditingEngine()
             with st.spinner("Building AI cut plan — Ollama edit-decision engine…"):
                 plan = engine.build_edit_plan(
@@ -542,6 +636,7 @@ def render_analysis_tab() -> None:
                     profile_key=profile_key,
                     execution_mode=execution_mode,
                     force_rule_based=force_rule_based,
+                    vision=vision_for_plan,
                 )
             if engine.last_error:
                 st.info(engine.last_error)
@@ -556,6 +651,9 @@ def render_analysis_tab() -> None:
         analysis = st.session_state.get("audio_analysis")
         if analysis is not None and analysis.video_title == uploaded.name:
             render_audio_analysis_results(analysis)
+        vision = st.session_state.get("vision_analysis")
+        if vision is not None and vision.video_title == uploaded.name:
+            render_vision_analysis_results(vision)
     else:
         st.info("No video uploaded yet. Upload a clip to preview it and stage the analysis pipeline.")
         if st.button("Load sample mock manifest without video", use_container_width=True):

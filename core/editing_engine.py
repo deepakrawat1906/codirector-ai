@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 from core.audio_analyzer import AudioAnalysis
 from core.profiles import get_profile
-from core.schema import CutSegment, EditPlan, ExecutionMode
+from core.schema import CutSegment, EditPlan, ExecutionMode, VisionAnalysis
 from models.ollama_client import OllamaClient, OllamaError
 from models.prompt_templates import (
     EDIT_DECISION_SYSTEM_PROMPT,
@@ -53,6 +53,17 @@ def _regions(analysis: AudioAnalysis) -> tuple[list[tuple[float, float]], list[t
     silence = [(r.start, r.end) for r in analysis.silence_regions]
     energy = [(w.start, w.end) for w in analysis.high_energy_windows]
     return silence, energy
+
+
+def _vision_prompt_args(vision: VisionAnalysis | None) -> dict:
+    """Render Phase 5 vision context into kwargs for the edit-decision prompt."""
+    if vision is None:
+        return {}
+    args: dict = {"scene_tags": vision.scene_tags, "detected_objects": vision.objects}
+    flags = [f"{flag} at [{m.start:.2f}-{m.end:.2f}]s" for m in vision.quality for flag in m.flags]
+    if flags:
+        args["quality_flags"] = flags
+    return args
 
 
 def _synthesized_shot_boundaries(analysis: AudioAnalysis) -> list[float]:
@@ -283,8 +294,14 @@ class EditingEngine:
         shot_boundaries: list[float] | None = None,
         past_feedback: str = "",
         force_rule_based: bool = False,
+        vision: VisionAnalysis | None = None,
     ) -> EditPlan:
-        """Build a validated, contiguous :class:`EditPlan` for an analysis."""
+        """Build a validated, contiguous :class:`EditPlan` for an analysis.
+
+        Pass ``vision`` (a Phase 5 :class:`VisionAnalysis`) to feed scene tags,
+        detected objects and quality flags into the LLM prompt, and to prefer
+        its real scene boundaries over the synthesized downbeat proxy.
+        """
         self.last_error = None
         self.used_fallback = False
         title = video_title or analysis.video_title
@@ -308,6 +325,9 @@ class EditingEngine:
         profile = get_profile(profile_key)
         profile_name = profile.get("display_name", profile_key or "Cinematic")
         silence, energy = _regions(analysis)
+        shot_bounds = shot_boundaries
+        if shot_bounds is None and vision is not None and vision.scene_boundaries:
+            shot_bounds = vision.scene_boundaries
         prompt = build_edit_decision_prompt(
             video_title=title,
             profile_name=profile_name,
@@ -315,8 +335,9 @@ class EditingEngine:
             transcript=_transcript_text(analysis),
             silence_regions=silence,
             high_energy_windows=energy,
-            shot_boundaries=shot_boundaries or _synthesized_shot_boundaries(analysis),
+            shot_boundaries=shot_bounds or _synthesized_shot_boundaries(analysis),
             past_feedback=past_feedback,
+            **_vision_prompt_args(vision),
         )
 
         duration = analysis.duration_sec or 120.0

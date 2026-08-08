@@ -23,6 +23,9 @@ data/*
 *.wav
 *.mp3
 
+# Model weights (downloaded on demand, e.g. ultralytics yolov8n.pt)
+*.pt
+
 # Environment & Logs
 .env
 .streamlit/
