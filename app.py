@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 import yaml
@@ -168,6 +169,86 @@ def _dataframe_to_plan(df: pd.DataFrame, plan: EditPlan) -> EditPlan:
     return plan.model_copy(update={"timeline": timeline})
 
 
+def _audio_timeline_chart(analysis: AudioAnalysis) -> alt.Chart:
+    """Layered timeline: silence + high-energy bands, beat ticks, downbeat rules.
+
+    Design follows the dataviz method: categorical hue order fixed by series
+    (never cycled), a single shared time axis, thin rounded bands with a gap
+    between fills, ≥8px tick markers, and a dashed rule for measure boundaries
+    (a reference, not a series). Light/dark steps are selected from the theme.
+    """
+    base_theme = st.get_option("theme.base")
+    base_theme = base_theme if base_theme in ("light", "dark") else "light"
+    series = {
+        "High energy": {"light": "#2a78d6", "dark": "#3987e5"},  # categorical slot 1
+        "Silence": {"light": "#eb6834", "dark": "#d95926"},  # categorical slot 2
+        "Beat": {"light": "#1baf7a", "dark": "#199e70"},  # categorical slot 3
+    }
+    color_of = {k: v[base_theme] for k, v in series.items()}
+    muted = "#52514e" if base_theme == "light" else "#c3c2b7"
+
+    bands = pd.DataFrame(
+        [
+            {"start": r.start, "end": r.end, "kind": "Silence"}
+            for r in analysis.silence_regions
+        ]
+        + [
+            {"start": w.start, "end": w.end, "kind": "High energy"}
+            for w in analysis.high_energy_windows
+        ]
+    )
+    beats = pd.DataFrame(
+        [{"time": b, "kind": "Beat"} for b in analysis.beats] if analysis.beats else None
+    )
+    downbeats = pd.DataFrame(
+        [{"time": d} for d in analysis.downbeats] if analysis.downbeats else None
+    )
+
+    chart = alt.layer(
+        alt.Chart(bands)
+        .mark_bar(height=16, cornerRadius=3)
+        .encode(
+            x=alt.X("start:Q", title="time (s)", axis=alt.Axis(grid=False)),
+            x2="end:Q",
+            y=alt.Y(
+                "kind:N",
+                title=None,
+                sort=["High energy", "Silence"],
+                axis=alt.Axis(domain=False, ticks=False),
+            ),
+            color=alt.Color(
+                "kind:N",
+                scale=alt.Scale(
+                    domain=["High energy", "Silence"],
+                    range=[color_of["High energy"], color_of["Silence"]],
+                ),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            tooltip=[
+                alt.Tooltip("kind:N", title="Region"),
+                alt.Tooltip("start:Q", title="start (s)", format=".2f"),
+                alt.Tooltip("end:Q", title="end (s)", format=".2f"),
+            ],
+        ),
+        alt.Chart(beats)
+        .mark_tick(color=color_of["Beat"], thickness=2, size=12)
+        .encode(
+            x="time:Q",
+            y=alt.Y(
+                "kind:N",
+                title=None,
+                sort=["Beat"],
+                axis=alt.Axis(domain=False, ticks=False),
+            ),
+        ),
+        alt.Chart(downbeats).mark_rule(color=muted, strokeDash=[4, 3], opacity=0.7).encode(x="time:Q"),
+    ).resolve_scale(y="independent").properties(
+        height=110,
+        title=alt.TitleParams("Audio timeline — silence, high-energy windows & beat grid", anchor="start", dy=-6),
+    )
+    return chart
+
+
 def render_audio_analysis_results(analysis: AudioAnalysis) -> None:
     """Render a completed AudioAnalysis in Tab 2 (metrics, transcript, energy)."""
     source = "🟢 real (Whisper + Librosa)" if analysis.source == "real" else "🟡 mock fallback"
@@ -178,6 +259,12 @@ def render_audio_analysis_results(analysis: AudioAnalysis) -> None:
     col_bpm.metric("BPM", f"{analysis.bpm:.0f}")
     col_beats.metric("Beats detected", len(analysis.beats))
     col_sil.metric("Silence gaps", len(analysis.silence_regions))
+
+    has_timeline = analysis.silence_regions or analysis.high_energy_windows or analysis.beats
+    if has_timeline:
+        st.markdown("#### 🎚️ Audio timeline")
+        st.altair_chart(_audio_timeline_chart(analysis), use_container_width=True)
+        st.caption("Dashed rules mark 4/4 measure downbeats — Phase 3 snaps cuts onto them.")
 
     with st.expander("📝 Transcript", expanded=True):
         if analysis.transcript:
