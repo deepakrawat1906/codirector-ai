@@ -374,3 +374,23 @@ def test_engine_without_vision_omits_vision_block():
     assert "VISION CONTEXT:" not in prompt
     assert "SCENE TAGS" not in prompt
     assert "QUALITY FLAGS" not in prompt
+
+
+def test_engine_injects_past_feedback_rules():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis(), past_feedback="Prefer cut over keep (2×)")
+    prompt = client.calls[0]["prompt"]
+    assert "LEARNED FEEDBACK RULES (respect these preferences):" in prompt
+    assert "Prefer cut over keep (2×)" in prompt
+
+
+def test_engine_without_feedback_omits_feedback_block():
+    client = _FakeClient(
+        responses=[{"video_title": "clip.mp4", "target_pacing": "moderate", "timeline": []}]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_make_analysis())
+    assert "LEARNED FEEDBACK RULES" not in client.calls[0]["prompt"]

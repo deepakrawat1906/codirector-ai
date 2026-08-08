@@ -1,11 +1,12 @@
 """CoDirector AI — Streamlit UI (Phase 1).
 
-Five tabs:
+Six tabs:
   1. Script Generator   — idea -> Ollama -> structured script (mock fallback)
   2. Raw Video & Analysis — upload, execution-mode toggle, HTML5 player
   3. AI Cut Manifest & Timeline — interactive edit-plan table with overrides
   4. Captions & Style Preview  — caption list + auto-positioning rules
   5. Render & Export     — progress bar + output preview placeholder
+  6. Batch & Feedback    — unattended render queue + learned preference rules
 
 Run:  ``streamlit run app.py``   (or ``docker compose up``)
 """
@@ -28,6 +29,8 @@ from core.audio_analyzer import (
 )
 from core.editing_engine import EditingEngine
 from core.executor import RenderError, RenderExecutor
+from core.feedback import FeedbackStore
+from core.job_queue import JobProcessor, JobStore
 from core.profiles import default_profile_key, get_profile_names
 from core.quality_analyzer import QualityAnalyzer
 from core.scene_detector import SceneDetector
@@ -42,6 +45,12 @@ from core.schema import (
 )
 from core.script_generator import ScriptGenerator, generate_mock_script
 from core.vision_analyzer import VisionAnalyzer
+from core.youtube_publisher import (
+    ChapterGenerator,
+    YoutubePublisher,
+    format_chapters,
+    youtube_available,
+)
 from models.prompt_templates import SCRIPT_GENERATION_SYSTEM_PROMPT
 
 # ---------------------------------------------------------------------------
@@ -74,12 +83,22 @@ def _init_state() -> None:
         "execution_mode": "manual_approval",
         "audio_analysis": None,
         "vision_analysis": None,
+        "profile_key": "",
+        "batch_results": [],
+        "chapters": [],
+        "publish_report": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
 
 
 _init_state()
+
+# Persist across reruns in the same process (Phase 6): feedback.json learning
+# store plus the jobs.json batch queue and its draggable worker.
+_feedback_store = FeedbackStore()
+_job_store = JobStore()
+_job_processor = JobProcessor(store=_job_store)
 
 # ---------------------------------------------------------------------------
 # Config / helpers
@@ -169,6 +188,17 @@ def _dataframe_to_plan(df: pd.DataFrame, plan: EditPlan) -> EditPlan:
         for _, row in df.iterrows()
     ]
     return plan.model_copy(update={"timeline": timeline})
+
+
+def _log_feedback_overrides(prev: EditPlan, new: EditPlan) -> int:
+    """Persist the user's latest timeline overrides to ``data/feedback.json``.
+
+    Diffs the previous plan state against the freshly edited one so each manual
+    accept/reject decision is recorded exactly once, with the profile attached.
+    """
+    store = FeedbackStore()
+    count = store.log_plan_overrides(prev, new, video_title=new.video_title, profile=st.session_state.get("profile_key", ""))
+    return count
 
 
 def _audio_timeline_chart(analysis: AudioAnalysis) -> alt.Chart:
@@ -623,6 +653,7 @@ def render_analysis_tab() -> None:
             )
 
         if gen_cut_plan:
+            st.session_state["profile_key"] = profile_key
             analysis_for_plan = st.session_state.get("audio_analysis")
             if analysis_for_plan is None or analysis_for_plan.video_title != uploaded.name:
                 analysis_for_plan = generate_mock_audio_analysis(uploaded.name)
@@ -637,6 +668,7 @@ def render_analysis_tab() -> None:
                     execution_mode=execution_mode,
                     force_rule_based=force_rule_based,
                     vision=vision_for_plan,
+                    past_feedback=_feedback_store.feedback_rules(),
                 )
             if engine.last_error:
                 st.info(engine.last_error)
@@ -726,6 +758,7 @@ def render_manifest_tab() -> None:
         st.session_state["timeline_df"] = edited
         updated = _dataframe_to_plan(edited, plan)
         if updated != plan:
+            _log_feedback_overrides(plan, updated)
             st.session_state["edit_plan"] = updated
             st.toast("Timeline updated ✓", icon="✂️")
 
@@ -746,11 +779,16 @@ def render_manifest_tab() -> None:
                     )
                 else:
                     current = st.session_state["edit_plan"]
-                    timeline = [
-                        seg.model_copy(update={"action": action, "speed_factor": 1.8 if action == "speed_up" else 0.75 if action == "zoom_in" else seg.speed_factor})
-                        for seg in current.timeline
-                    ]
-                    st.session_state["edit_plan"] = current.model_copy(update={"timeline": timeline})
+                    updated_bulk = current.model_copy(
+                        update={
+                            "timeline": [
+                                seg.model_copy(update={"action": action, "speed_factor": 1.8 if action == "speed_up" else 0.75 if action == "zoom_in" else seg.speed_factor})
+                                for seg in current.timeline
+                            ]
+                        }
+                    )
+                    _log_feedback_overrides(current, updated_bulk)
+                    st.session_state["edit_plan"] = updated_bulk
                 st.session_state["timeline_df"] = None
                 st.rerun()
 
@@ -870,6 +908,56 @@ def render_captions_tab() -> None:
 # ---------------------------------------------------------------------------
 
 
+def render_publish_section(video_name: str | None) -> None:
+    """LLM chapter markers + guarded YouTube publish for the last render (Phase 6)."""
+    rendered = Path("outputs") / f"{Path(video_name).stem}_cut.mp4" if video_name else None
+    if rendered is None or not rendered.exists():
+        st.info("Render a video above to enable chapter generation & publishing.")
+        return
+
+    with st.expander("Generate chapters & publish to YouTube", expanded=False):
+        if st.button("⚙️ Generate chapter markers", use_container_width=False):
+            analysis = st.session_state.get("audio_analysis")
+            if analysis is None or (video_name and analysis.video_title != video_name):
+                analysis = generate_mock_audio_analysis(video_name or "clip")
+            generator = ChapterGenerator()
+            chapters = generator.generate(analysis)
+            st.session_state["chapters"] = chapters
+            st.session_state["publish_report"] = None
+            if generator.used_fallback and generator.last_error:
+                st.info(generator.last_error)
+            st.success(f"{len(chapters)} chapter markers ready.")
+        chapters = st.session_state.get("chapters") or []
+        if chapters:
+            st.code(format_chapters(chapters), language="text")
+        else:
+            st.caption("No chapters yet — generate markers to embed timestamps in the description.")
+
+        title = st.text_input("Video title", value=Path(rendered).stem.replace("_cut", ""), key="publish_title")
+        description = st.text_area("Description", value="Automatically cut with CoDirector AI.", key="publish_desc")
+        privacy = st.selectbox("Privacy", options=["unlisted", "private", "public"], index=0, key="publish_privacy")
+        if youtube_available():
+            st.caption("YouTube API configured — a real upload will be attempted.")
+        else:
+            st.caption("YouTube API not configured — publish returns a mock report with setup steps.")
+        if st.button("📤 Publish to YouTube", type="primary", disabled=not chapters):
+            report = YoutubePublisher().publish(
+                str(rendered),
+                title=title,
+                description=description,
+                chapters=chapters,
+                privacy_status=privacy,
+            )
+            st.session_state["publish_report"] = report
+        report = st.session_state.get("publish_report")
+        if report:
+            if report.get("published"):
+                st.success(f"✅ Published → {report['url']} ({report.get('privacy_status')})")
+            else:
+                st.info("Publishing unavailable (no YouTube credentials) — mock publish report:")
+            st.json(report)
+
+
 def render_render_tab() -> None:
     st.subheader("🎞️ Render & Export")
     st.caption("FFmpeg executor (Phase 4) turns the approved EditPlan into a rendered video — sliced, speed-ramped, beat-snapped, captioned and concatenated.")
@@ -933,6 +1021,9 @@ def render_render_tab() -> None:
         with st.expander("📦 Render report"):
             st.json(report)
 
+    st.markdown("#### 🚀 Chapters & YouTube publish")
+    render_publish_section(video_name)
+
     st.markdown("#### Output preview")
     with st.container(border=True):
         rendered = Path("outputs") / f"{Path(video_name).stem}_cut.mp4" if video_name else None
@@ -945,6 +1036,113 @@ def render_render_tab() -> None:
     if st.button("Clear session state", use_container_width=False):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Tab 6 — Batch & Feedback
+# ---------------------------------------------------------------------------
+
+
+def render_batch_tab() -> None:
+    st.subheader("📦 Batch & Feedback")
+    st.caption(
+        "Unattended batch renders from a drop folder, plus the learned preference "
+        "rules your manual overrides taught the AI."
+    )
+
+    st.markdown("#### 🗂️ Render queue")
+    uploaded_files = st.file_uploader(
+        "Drop videos to queue for batch render",
+        type=["mp4", "mov", "avi", "mkv", "m4v", "webm"],
+        accept_multiple_files=True,
+        key="batch_uploader",
+        help="Each file is saved to temp/ and enqueued in data/jobs.json.",
+    )
+    if uploaded_files:
+        added = 0
+        for file in uploaded_files:
+            path = Path("temp") / file.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(file.getbuffer())
+            if not any(job.video_path == str(path) for job in _job_store.jobs):
+                _job_store.add(
+                    str(path),
+                    profile=default_profile_key(),
+                    execution_mode=st.session_state["execution_mode"],
+                )
+                added += 1
+        if added:
+            st.success(f"Queued {added} job(s) for batch render.")
+
+    jobs = _job_store.list()
+    if jobs:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "job_id": job.job_id,
+                        "video": Path(job.video_path).name,
+                        "profile": job.profile,
+                        "mode": job.execution_mode,
+                        "status": job.status,
+                        "output": job.output_path or "",
+                        "error": job.error or "",
+                    }
+                    for job in jobs
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.caption(
+            f"{len(_job_store.pending())} pending · "
+            f"{sum(1 for job in jobs if job.status == 'completed')} completed · "
+            f"{sum(1 for job in jobs if job.status == 'failed')} failed"
+        )
+    else:
+        st.info("Queue is empty — drop videos above to enqueue jobs.")
+
+    col_worker, col_step, col_clear = st.columns(3)
+    with col_worker:
+        worker_label = "⏹ Stop worker" if _job_processor.worker_running else "▶️ Start worker"
+        if st.button(worker_label, use_container_width=True):
+            if _job_processor.worker_running:
+                _job_processor.stop_worker()
+            else:
+                _job_processor.start_worker()
+    with col_step:
+        if st.button("▶️ Process next job (sync)", use_container_width=True):
+            result = _job_processor.process_one()
+            if result is None:
+                st.info("Queue is empty — nothing to process.")
+            else:
+                st.session_state["batch_results"] = [result, *st.session_state["batch_results"]][:10]
+    with col_clear:
+        if st.button("🗑️ Clear completed & failed", use_container_width=True):
+            removed = 0
+            for job in list(_job_store.jobs):
+                if job.status in ("completed", "failed"):
+                    _job_store.remove(job.job_id)
+                    removed += 1
+            if removed:
+                st.toast(f"Removed {removed} finished job(s).", icon="🗑️")
+
+    if st.session_state["batch_results"]:
+        st.markdown("#### Recent results")
+        for result in st.session_state["batch_results"]:
+            st.json(result)
+
+    st.divider()
+    st.markdown("#### 🧠 Learned feedback")
+    st.caption(
+        f"{_feedback_store.count('override')} overrides · "
+        f"{_feedback_store.count('accept')} accepts logged to `data/feedback.json`"
+    )
+    rules = _feedback_store.feedback_rules()
+    st.code(rules or "(no feedback yet — override segments in the AI Cut Manifest tab)", language="text")
+    if st.button("Clear feedback log", use_container_width=False):
+        _feedback_store.clear()
         st.rerun()
 
 
@@ -962,20 +1160,20 @@ with st.sidebar:
     st.markdown("- `core/audio_analyzer.py` — Whisper + Librosa")
     st.markdown("- `core/editing_engine.py` — Ollama cut decisions")
     st.markdown("- `core/executor.py` — FFmpeg render (slicing, captions, concat)")
+    st.markdown("- `core/feedback.py` — learned preference rules")
+    st.markdown("- `core/job_queue.py` — batch render queue")
+    st.markdown("- `core/youtube_publisher.py` — chapters + guarded publish")
     st.markdown("- `models/prompt_templates.py` — LLM prompts")
     st.markdown("- `config/*.yaml` — profiles & caption styles")
     st.divider()
-    st.markdown(
-        "**Up next:** Phase 3.5 captions (MediaPipe) · Phase 5 vision & quality "
-        "· Phase 6 feedback + queue."
-    )
+    st.markdown("**Up next:** Phase 3.5 captions (MediaPipe) · Phase 7 DevOps & CI/CD")
 
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
 
-tab_script, tab_analysis, tab_manifest, tab_captions, tab_render = st.tabs(
-    ["🖊️ Script Generator", "📹 Raw Video & Analysis", "✂️ AI Cut Manifest & Timeline", "💬 Captions & Style Preview", "🎞️ Render & Export"]
+tab_script, tab_analysis, tab_manifest, tab_captions, tab_render, tab_batch = st.tabs(
+    ["🖊️ Script Generator", "📹 Raw Video & Analysis", "✂️ AI Cut Manifest & Timeline", "💬 Captions & Style Preview", "🎞️ Render & Export", "📦 Batch & Feedback"]
 )
 
 with tab_script:
@@ -988,3 +1186,5 @@ with tab_captions:
     render_captions_tab()
 with tab_render:
     render_render_tab()
+with tab_batch:
+    render_batch_tab()
