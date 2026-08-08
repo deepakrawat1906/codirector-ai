@@ -12,7 +12,6 @@ Run:  ``streamlit run app.py``   (or ``docker compose up``)
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import altair as alt
@@ -28,6 +27,7 @@ from core.audio_analyzer import (
     is_whisper_available,
 )
 from core.editing_engine import EditingEngine
+from core.executor import RenderError, RenderExecutor
 from core.profiles import default_profile_key, get_profile_names
 from core.schema import (
     AudioAnalysis,
@@ -774,42 +774,75 @@ def render_captions_tab() -> None:
 
 def render_render_tab() -> None:
     st.subheader("🎞️ Render & Export")
-    st.caption("FFmpeg executor (Phase 4) turns the approved EditPlan into a rendered video. This tab demos the pipeline.")
+    st.caption("FFmpeg executor (Phase 4) turns the approved EditPlan into a rendered video — sliced, speed-ramped, beat-snapped, captioned and concatenated.")
 
     plan: EditPlan | None = st.session_state.get("edit_plan")
-    video_name = plan.video_title if plan else "—"
+    video_name = st.session_state.get("uploaded_video_name")
+    source = Path("temp") / video_name if video_name else None
 
     col_in, col_out, col_mode = st.columns(3)
-    col_in.metric("Input", video_name)
+    col_in.metric("Input", video_name or "—")
     col_out.metric("Suggested BPM", plan.suggested_music_bpm if plan else "—")
     col_mode.metric("Execution mode", _mode_label(plan.execution_mode) if plan else "—")
 
+    if not ffmpeg_available():
+        st.warning("FFmpeg not found on PATH — install it (with libass) to render.")
+
     st.markdown("#### Render progress")
-    progress = st.progress(0.0, text="Idle — press **Simulate Render**")
+    progress = st.progress(0.0, text="Idle — press **Render Video**")
     status_text = st.empty()
 
-    if st.button("▶️ Simulate Render (Phase 1 demo)", type="primary"):
-        for pct in range(0, 101, 5):
-            progress.progress(pct / 100, text=f"Rendering {pct}%")
-            status_text.caption(
-                {
-                    "analyzing": "Transcribing + beat-mapping…",
-                    "cutting": "Slicing segments & speed-ramping…",
-                    "captions": "Overlaying captions (ASS burn-in)…",
-                    "muxing": "Concatenating & muxing audio…",
-                }.get("muxing", "FFmpeg executor running…")
-            )
-            time.sleep(0.06)
+    can_render = plan is not None and source is not None and source.exists()
+    if not can_render:
+        st.info("Upload a video in **Tab 2** and generate an AI cut plan to enable rendering.")
+
+    if st.button("▶️ Render Video", type="primary", disabled=not can_render):
+        beats = None
+        analysis = st.session_state.get("audio_analysis")
+        if analysis is not None and video_name and analysis.video_title == video_name:
+            beats = analysis.beats
+        captions = st.session_state.get("captions")
+        output = Path("outputs") / f"{Path(video_name).stem}_cut.mp4"
+
+        def _on_progress(fraction: float, message: str) -> None:
+            progress.progress(min(fraction, 1.0), text=message)
+            status_text.caption(message)
+
+        try:
+            executor = RenderExecutor()
+            with st.spinner("Rendering…"):
+                report = executor.render(plan, source, output_path=output, beats=beats, captions=captions, progress=_on_progress)
+        except RenderError as exc:
+            st.error(f"Render failed: {exc}")
+            return
+
+        st.session_state["render_report"] = report
         progress.progress(1.0, text="Done")
-        st.success("✅ Render complete (simulated). The FFmpeg executor arrives in **Phase 4**.")
-        st.balloons()
+        duration = report.get("output_duration_sec")
+        duration_txt = f"{duration:.1f}s" if duration is not None else "?"
+        st.success(
+            f"✅ Render complete — {duration_txt} output from {report['segments_rendered']} "
+            f"segments ({report['cut_segments_skipped']} cut, "
+            f"{'beats snapped' if report['beats_snapped'] else 'no beat grid'})."
+        )
+        st.download_button(
+            "⬇️ Download rendered video",
+            data=output.read_bytes(),
+            file_name=output.name,
+            mime="video/mp4",
+            use_container_width=False,
+        )
+        with st.expander("📦 Render report"):
+            st.json(report)
 
     st.markdown("#### Output preview")
     with st.container(border=True):
-        st.markdown(
-            "🎬 *Final video preview placeholder* — rendered clips will appear here, "
-            "alongside the caption overlay and beat-synced soundtrack."
-        )
+        rendered = Path("outputs") / f"{Path(video_name).stem}_cut.mp4" if video_name else None
+        if rendered is not None and rendered.exists():
+            st.video(str(rendered))
+            st.caption("Rendered from the approved EditPlan — the preview above is the actual output file.")
+        else:
+            st.markdown("🎬 *Rendered clip will appear here after you press **Render Video**.*")
 
     if st.button("Clear session state", use_container_width=False):
         for key in list(st.session_state.keys()):
@@ -825,16 +858,18 @@ with st.sidebar:
     st.header("🎬 CoDirector AI")
     st.caption("Local-first AI video co-pilot")
     st.divider()
-    st.markdown("**Phase 1 modules**")
+    st.markdown("**Core modules**")
     st.markdown("- `core/schema.py` — Pydantic models")
     st.markdown("- `core/script_generator.py` — Ollama + mock fallback")
+    st.markdown("- `core/audio_analyzer.py` — Whisper + Librosa")
+    st.markdown("- `core/editing_engine.py` — Ollama cut decisions")
+    st.markdown("- `core/executor.py` — FFmpeg render (slicing, captions, concat)")
     st.markdown("- `models/prompt_templates.py` — LLM prompts")
     st.markdown("- `config/*.yaml` — profiles & caption styles")
     st.divider()
     st.markdown(
-        "**Up next:** Phase 2 audio (Whisper + Librosa) · Phase 3 edit engine · "
-        "Phase 3.5 captions (MediaPipe) · Phase 4 FFmpeg render · Phase 5 vision · "
-        "Phase 6 feedback + queue."
+        "**Up next:** Phase 3.5 captions (MediaPipe) · Phase 5 vision & quality "
+        "· Phase 6 feedback + queue."
     )
 
 # ---------------------------------------------------------------------------
