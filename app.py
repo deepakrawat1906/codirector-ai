@@ -27,6 +27,8 @@ from core.audio_analyzer import (
     is_librosa_available,
     is_whisper_available,
 )
+from core.editing_engine import EditingEngine
+from core.profiles import default_profile_key, get_profile_names
 from core.schema import (
     AudioAnalysis,
     Caption,
@@ -35,12 +37,7 @@ from core.schema import (
     ExecutionMode,
     Script,
 )
-from core.script_generator import (
-    ScriptGenerator,
-    default_profile_key,
-    generate_mock_script,
-    get_profile_names,
-)
+from core.script_generator import ScriptGenerator, generate_mock_script
 from models.prompt_templates import SCRIPT_GENERATION_SYSTEM_PROMPT
 
 # ---------------------------------------------------------------------------
@@ -480,7 +477,7 @@ def render_analysis_tab() -> None:
                 "Audio analysis will fall back to **mock data** until they're installed."
             )
 
-        col_run, col_plan = st.columns(2)
+        col_run, col_plan, col_edit = st.columns(3)
         with col_run:
             run_analysis = st.button(
                 "🔍 Run Audio Analysis",
@@ -495,6 +492,26 @@ def render_analysis_tab() -> None:
                 )
                 st.session_state["timeline_df"] = None
                 st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
+        with col_edit:
+            gen_cut_plan = st.button(
+                "🤖 Generate AI Cut Plan",
+                type="primary",
+                use_container_width=True,
+                help="Ollama edit-decision engine — rule-based fallback when offline.",
+            )
+
+        profile_key = st.selectbox(
+            "Editing profile (steers AI cut decisions)",
+            options=get_profile_names(),
+            index=get_profile_names().index(default_profile_key()) if default_profile_key() in get_profile_names() else 0,
+            help="Profile rules: silence thresholds, pacing mode, jump cuts, target BPM.",
+        )
+
+        force_rule_based = st.checkbox(
+            "Force rule-based plan (no Ollama)",
+            value=False,
+            help="Deterministic plan from the analysis — skip the LLM for instant previews.",
+        )
 
         force_mock_audio = st.checkbox(
             "Force mock analysis (instant, no Whisper/Librosa)",
@@ -512,6 +529,29 @@ def render_analysis_tab() -> None:
                 st.session_state["audio_analysis"] = analysis
                 if analyzer.last_error:
                     st.info(analyzer.last_error)
+
+        if gen_cut_plan:
+            analysis_for_plan = st.session_state.get("audio_analysis")
+            if analysis_for_plan is None or analysis_for_plan.video_title != uploaded.name:
+                analysis_for_plan = generate_mock_audio_analysis(uploaded.name)
+            engine = EditingEngine()
+            with st.spinner("Building AI cut plan — Ollama edit-decision engine…"):
+                plan = engine.build_edit_plan(
+                    analysis_for_plan,
+                    video_title=uploaded.name,
+                    profile_key=profile_key,
+                    execution_mode=execution_mode,
+                    force_rule_based=force_rule_based,
+                )
+            if engine.last_error:
+                st.info(engine.last_error)
+            st.session_state["edit_plan"] = plan
+            st.session_state["timeline_df"] = None
+            source = "rule-based" if engine.used_fallback else "LLM"
+            st.success(
+                f"Cut plan ready — {len(plan.timeline)} segments from a **{source}** decision. "
+                "Open the **AI Cut Manifest** tab to review & override."
+            )
 
         analysis = st.session_state.get("audio_analysis")
         if analysis is not None and analysis.video_title == uploaded.name:

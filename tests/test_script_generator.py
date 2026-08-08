@@ -4,16 +4,15 @@ import json
 
 import pytest
 
-from core.schema import Script, ScriptSection
-from core.script_generator import (
-    ScriptGenerator,
-    _extract_json_object,
+from core.profiles import (
     default_profile_key,
-    generate_mock_script,
     get_profile,
     get_profile_names,
     load_editing_profiles,
 )
+from core.schema import Script, ScriptSection
+from core.script_generator import ScriptGenerator, generate_mock_script
+from models.ollama_client import extract_json_object
 
 
 def test_mock_script_has_full_arc():
@@ -63,24 +62,24 @@ def test_get_profile_names_order():
 
 def test_extract_json_object_from_fenced_output():
     raw = 'Here you go:\n```json\n{"title": "T", "target_video_type": "cinematic", "sections": []}\n```'
-    obj = _extract_json_object(raw)
+    obj = extract_json_object(raw)
     assert obj["title"] == "T"
 
 
 def test_extract_json_object_plain():
-    obj = _extract_json_object('{"a": 1, "b": {"c": [1, 2]}}')
+    obj = extract_json_object('{"a": 1, "b": {"c": [1, 2]}}')
     assert obj == {"a": 1, "b": {"c": [1, 2]}}
 
 
 def test_extract_json_object_nested_braces_in_string():
     raw = '{"text": "say {hello} world", "ok": true}'
-    obj = _extract_json_object(raw)
+    obj = extract_json_object(raw)
     assert obj["text"] == "say {hello} world"
 
 
 def test_extract_json_object_missing_raises():
     with pytest.raises(json.JSONDecodeError):
-        _extract_json_object("no json here at all")
+        extract_json_object("no json here at all")
 
 
 def test_generator_offline_falls_back_to_mock():
