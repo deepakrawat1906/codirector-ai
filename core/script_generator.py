@@ -4,26 +4,26 @@ Expands a short creator idea into a validated :class:`~core.schema.Script`
 via the local Ollama REST API. If Ollama is offline, misconfigured or returns
 invalid JSON, the engine degrades gracefully to a deterministic mock script so
 the Streamlit UI always has something to render (per PROJECT_SPEC.md directive 3).
+
+Profile loading and the HTTP client live in :mod:`core.profiles` and
+:mod:`models.ollama_client` respectively (shared with the Phase 3 edit engine).
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
-from pathlib import Path
 
-import requests
-import yaml
 from pydantic import ValidationError
 
+from core.profiles import (
+    get_profile,
+    pacing_summary,
+)
 from core.schema import Script, ScriptSection, VideoType
+from models.ollama_client import OllamaClient, OllamaError
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
-EDITING_PROFILES_PATH = CONFIG_DIR / "editing_profiles.yaml"
-
-DEFAULT_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-DEFAULT_MODEL = os.environ.get("OLLAMA_SCRIPT_MODEL", "mistral")
+DEFAULT_SCRIPT_MODEL = os.environ.get("OLLAMA_SCRIPT_MODEL", "mistral")
 
 # Short-form formats have no room for a 5-section arc; keep it tight.
 _SECTION_LENGTHS: dict[VideoType, list[float]] = {
@@ -31,52 +31,6 @@ _SECTION_LENGTHS: dict[VideoType, list[float]] = {
     "vlog_10_15min": [30.0, 60.0, 180.0, 90.0, 45.0],
     "cinematic": [25.0, 50.0, 160.0, 80.0, 40.0],
 }
-
-
-def load_editing_profiles() -> dict:
-    """Load ``config/editing_profiles.yaml`` into a nested dict."""
-    with EDITING_PROFILES_PATH.open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
-    return data.get("profiles", {})
-
-
-def get_profile(profile_key: str) -> dict:
-    """Return one profile dict, falling back to the ``default: true`` profile."""
-    profiles = load_editing_profiles()
-    if profile_key in profiles:
-        return profiles[profile_key]
-    for profile in profiles.values():
-        if profile.get("default"):
-            return profile
-    return {}
-
-
-def get_profile_names() -> list[str]:
-    """Return available profile keys in YAML order."""
-    return list(load_editing_profiles().keys())
-
-
-def default_profile_key() -> str:
-    """Return the key of the profile flagged ``default: true`` (or first)."""
-    profiles = load_editing_profiles()
-    for key, profile in profiles.items():
-        if profile.get("default"):
-            return key
-    return next(iter(profiles)) if profiles else "cinematic"
-
-
-def _pacing_summary(profile: dict) -> str:
-    pacing = profile.get("pacing", {})
-    strategy = profile.get("cut_strategy", {})
-    parts = [
-        f"mode={pacing.get('mode', 'moderate')}",
-        f"target duration {profile.get('description', '')}".strip(),
-    ]
-    if pacing.get("min_clip_sec"):
-        parts.append(f"clip range {pacing['min_clip_sec']}–{pacing['max_clip_sec']}s")
-    if strategy.get("jump_cuts"):
-        parts.append("jump cuts allowed")
-    return "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -195,49 +149,33 @@ def generate_mock_script(idea: str, video_type: VideoType, profile_key: str = ""
 
 
 # ---------------------------------------------------------------------------
-# Ollama client + generation
+# Script generation (wraps the shared Ollama client)
 # ---------------------------------------------------------------------------
 
 class ScriptGenerator:
-    """Minimal, resilient client for Ollama ``/api/generate`` (Phase 3 expands it)."""
+    """Thin facade over :class:`~models.ollama_client.OllamaClient` for scripts.
+
+    Keeps the same public API used since Phase 1 (``is_available``,
+    ``list_models``, ``generate_script``, ``host``, ``last_error``) so the UI
+    and tests are untouched while the HTTP layer is shared with the edit engine.
+    """
 
     def __init__(self, host: str | None = None, model: str | None = None) -> None:
-        self.host = (host or DEFAULT_OLLAMA_HOST).rstrip("/")
-        self.model = model or DEFAULT_MODEL
-        self.session = requests.Session()
-        self.session.timeout = (2.0, 300.0)  # (connect, read) — generous read for slow CPU LLMs
+        self._client = OllamaClient(host=host, model=model or DEFAULT_SCRIPT_MODEL)
+        self.host = self._client.host
+        self.model = self._client.model
+        self.last_error: str | None = None
 
-    # -- connectivity ------------------------------------------------------
+    # -- connectivity (delegated) ------------------------------------------
 
     def is_available(self) -> bool:
-        """Return True when a reachable Ollama responds to ``GET /api/tags``."""
-        try:
-            resp = self.session.get(f"{self.host}/api/tags", timeout=2.0)
-            return resp.status_code == 200
-        except requests.RequestException:
-            return False
+        return self._client.is_available()
 
     def list_models(self) -> list[str]:
-        """Return model names currently pulled into Ollama."""
-        try:
-            resp = self.session.get(f"{self.host}/api/tags", timeout=3.0)
-            resp.raise_for_status()
-            return [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
-        except requests.RequestException:
-            return []
+        return self._client.list_models()
 
     def pull_model(self, model: str, stream: bool = False) -> bool:
-        """Best-effort ``POST /api/pull`` so first-run can fetch ``mistral``."""
-        try:
-            resp = self.session.post(
-                f"{self.host}/api/pull",
-                json={"name": model, "stream": stream},
-                timeout=(3.0, 600.0),
-            )
-            resp.raise_for_status()
-            return True
-        except requests.RequestException:
-            return False
+        return self._client.pull_model(model, stream=stream)
 
     # -- generation --------------------------------------------------------
 
@@ -253,16 +191,14 @@ class ScriptGenerator:
         response fails Pydantic validation. Any real error is reported through
         :attr:`last_error` so the UI can surface it.
         """
-        self.last_error: str | None = None
+        self.last_error = None
         from models.prompt_templates import (
             SCRIPT_GENERATION_SYSTEM_PROMPT,
             build_script_generation_prompt,
         )
 
-        if not self.is_available():
-            self.last_error = (
-                f"Ollama is offline at {self.host}. Using mock script data."
-            )
+        if not self._client.is_available():
+            self.last_error = f"Ollama is offline at {self.host}. Using mock script data."
             return generate_mock_script(idea, video_type, profile_key)
 
         profile = get_profile(profile_key)
@@ -271,62 +207,19 @@ class ScriptGenerator:
             idea=idea,
             video_type=video_type,
             profile_name=profile_name,
-            pacing_summary=_pacing_summary(profile),
+            pacing_summary=pacing_summary(profile),
         )
 
         try:
-            payload = {
-                "model": self.model,
-                "prompt": prompt,
-                "system": SCRIPT_GENERATION_SYSTEM_PROMPT,
-                "stream": False,
-                "format": "json",
-            }
-            resp = self.session.post(f"{self.host}/api/generate", json=payload)
-            resp.raise_for_status()
-
-            raw = resp.json().get("response", "")
-            data = _extract_json_object(raw)
-            script = Script.model_validate(data)
-            return script
-        except (requests.RequestException, json.JSONDecodeError, ValidationError) as exc:
+            data = self._client.generate_json(
+                system=SCRIPT_GENERATION_SYSTEM_PROMPT,
+                prompt=prompt,
+                model=self.model,
+            )
+            return Script.model_validate(data)
+        except (OllamaError, ValidationError) as exc:
             self.last_error = f"Ollama returned invalid output ({exc}). Using mock data."
             return generate_mock_script(idea, video_type, profile_key)
-
-
-def _extract_json_object(raw: str) -> dict:
-    """Locate the first balanced JSON object inside model output.
-
-    Handles Ollama wrapping the object in code fences or stray prose.
-    """
-    raw = raw.strip()
-    start = raw.find("{")
-    if start == -1:
-        raise json.JSONDecodeError("no JSON object found", raw, 0)
-
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(start, len(raw)):
-        ch = raw[i]
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(raw[start : i + 1])
-    raise json.JSONDecodeError("unbalanced JSON object", raw, start)
 
 
 def strip_idea(idea: str) -> str:

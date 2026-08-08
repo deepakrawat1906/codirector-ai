@@ -96,7 +96,8 @@ RULES:
 }
 - Cover the ENTIRE video; segments must be contiguous with no gaps or overlaps.
 - Respect the profile's min/max clip lengths, cut-on-silence and jump-cut rules.
-- Confidence < 0.5 means the engine is unsure; prefer "keep" in that case."""
+- Confidence < 0.5 means the engine is unsure; prefer "keep" in that case.
+- Keep every reasoning string SHORT (≤ 8 words). A verbose manifest is truncated."""
 
 
 def build_edit_decision_prompt(

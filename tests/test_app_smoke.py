@@ -119,3 +119,35 @@ def test_audio_analysis_flow_with_mock(app):
     assert analysis is not None
     assert analysis.source == "mock"
     assert len(analysis.transcript) == 5
+
+
+def test_generate_ai_cut_plan_button():
+    # "Generate AI Cut Plan" builds an EditPlan from the (mock) analysis via the
+    # editing engine. We tick "Force rule-based plan" so the test is deterministic
+    # and never waits on a CPU LLM; the manifest must be contiguous over the clip.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=120)
+    at.run()
+    assert not at.exception, f"initial render failed: {at.exception}"
+
+    at.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    at.run()
+
+    rule_based = next(c for c in at.checkbox if "rule-based" in c.label.lower())
+    rule_based.check()
+    at.run()
+
+    gen_btn = next(b for b in at.button if b.label == "🤖 Generate AI Cut Plan")
+    gen_btn.click()
+    at.run()
+
+    assert not at.exception, f"cut plan generation failed: {at.exception}"
+    plan = at.session_state["edit_plan"]
+    assert plan is not None
+    assert plan.video_title == "tone.mp4"
+    assert len(plan.timeline) >= 1
+    cursor = 0.0
+    for seg in plan.timeline:
+        assert seg.start >= cursor - 1e-6
+        assert seg.end > seg.start
+        cursor = seg.end
+    assert cursor > 0.0
