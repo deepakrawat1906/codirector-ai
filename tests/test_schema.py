@@ -5,7 +5,18 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from core.schema import Caption, CutSegment, EditJob, EditPlan, Script, ScriptSection
+from core.schema import (
+    AudioAnalysis,
+    Caption,
+    CutSegment,
+    EditJob,
+    EditPlan,
+    EnergyWindow,
+    Script,
+    ScriptSection,
+    SilenceRegion,
+    TranscriptSegment,
+)
 
 
 def _sample_section(**overrides) -> ScriptSection:
@@ -101,3 +112,45 @@ def test_edit_job_status_lifecycle():
     assert job.finished_at is None
     job = job.model_copy(update={"status": "completed"})
     assert job.status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Audio analysis models (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def test_transcript_segment_requires_end_after_start():
+    with pytest.raises(ValidationError):
+        TranscriptSegment(start=5.0, end=2.0, text="bad")
+
+
+def test_silence_region_duration_property():
+    region = SilenceRegion(start=1.0, end=3.5)
+    assert region.duration == 2.5
+    with pytest.raises(ValidationError):
+        SilenceRegion(start=3.0, end=1.0)
+
+
+def test_energy_window_defaults_and_bounds():
+    window = EnergyWindow(start=0.0, end=2.0)
+    assert window.peak_rms == 0.0
+    assert window.label == "high_energy"
+    with pytest.raises(ValidationError):
+        EnergyWindow(start=0.0, end=2.0, peak_rms=1.5)  # > 1.0
+
+
+def test_audio_analysis_aggregates():
+    analysis = AudioAnalysis(
+        video_title="clip.mp4",
+        duration_sec=10.0,
+        transcript=[TranscriptSegment(start=0.0, end=2.0, text="hi")],
+        silence_regions=[SilenceRegion(start=2.0, end=3.0)],
+        high_energy_windows=[EnergyWindow(start=3.0, end=5.0)],
+        bpm=120.0,
+        beats=[0.5, 1.0, 1.5],
+        downbeats=[0.5],
+        source="mock",
+    )
+    assert len(analysis.transcript) == 1
+    assert analysis.bpm == 120.0
+    assert analysis.source == "mock"

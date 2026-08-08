@@ -109,6 +109,70 @@ class EditPlan(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Audio analysis (Phase 2 — Whisper + Librosa)
+# ---------------------------------------------------------------------------
+
+
+class TranscriptSegment(BaseModel):
+    """A single timestamped line of speech (word-level timestamps come in Phase 3)."""
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    text: str
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @field_validator("end")
+    @classmethod
+    def end_after_start(cls, value: float, info) -> float:
+        start = info.data.get("start")
+        if start is not None and value <= start:
+            raise ValueError(f"transcript end ({value}) must be > start ({start})")
+        return value
+
+
+class SilenceRegion(BaseModel):
+    """A dead-air span the edit engine may choose to cut."""
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+    @field_validator("end")
+    @classmethod
+    def end_after_start(cls, value: float, info) -> float:
+        start = info.data.get("start")
+        if start is not None and value <= start:
+            raise ValueError(f"silence end ({value}) must be > start ({start})")
+        return value
+
+    @property
+    def duration(self) -> float:
+        return round(max(self.end - self.start, 0.0), 3)
+
+
+class EnergyWindow(BaseModel):
+    """A span of elevated audio energy, useful for syncing cuts/b-roll."""
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    peak_rms: float = Field(default=0.0, ge=0.0, le=1.0, description="Normalized peak RMS (0–1)")
+    label: str = Field(default="high_energy")
+
+
+class AudioAnalysis(BaseModel):
+    """Aggregated output of the Phase 2 analysis pipeline (audio only)."""
+
+    video_title: str
+    duration_sec: float = Field(default=0.0, ge=0)
+    transcript: list[TranscriptSegment] = Field(default_factory=list)
+    silence_regions: list[SilenceRegion] = Field(default_factory=list)
+    high_energy_windows: list[EnergyWindow] = Field(default_factory=list)
+    bpm: float = Field(default=0.0, ge=0)
+    beats: list[float] = Field(default_factory=list, description="Beat timestamps in seconds")
+    downbeats: list[float] = Field(default_factory=list, description="Measure downbeats in seconds")
+    source: str = Field(default="mock", description="'real' when Whisper/Librosa ran, 'mock' on fallback")
+
+
+# ---------------------------------------------------------------------------
 # Job queue
 # ---------------------------------------------------------------------------
 

@@ -83,3 +83,39 @@ def test_caption_style_preview_has_presets(app):
     for select in app.selectbox:
         style_options.extend(select.options)
     assert "cinematic" in style_options
+
+
+def _tiny_wav_bytes(sr: int = 8000) -> bytes:
+    """A 0.25s silent WAV — enough to stage an upload without any model work."""
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sr)
+        wav.writeframes(b"\x00\x00" * (sr // 4))
+    return buf.getvalue()
+
+
+def test_audio_analysis_flow_with_mock(app):
+    # Upload a tiny clip, force mock analysis (no Whisper/Librosa download),
+    # and run the analysis trigger from Tab 2. The uploader only accepts video
+    # extensions, so we name the payload *.mp4 (content is never decoded here).
+    app.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    app.run()
+
+    mock_box = next(c for c in app.checkbox if "mock analysis" in c.label.lower())
+    mock_box.check()
+    app.run()
+
+    run_btn = next(b for b in app.button if b.label == "🔍 Run Audio Analysis")
+    run_btn.click()
+    app.run()
+
+    assert not app.exception, f"audio analysis failed: {app.exception}"
+    analysis = app.session_state["audio_analysis"]
+    assert analysis is not None
+    assert analysis.source == "mock"
+    assert len(analysis.transcript) == 5

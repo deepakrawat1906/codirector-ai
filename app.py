@@ -19,7 +19,15 @@ import pandas as pd
 import streamlit as st
 import yaml
 
+from core.audio_analyzer import (
+    AudioAnalyzer,
+    ffmpeg_available,
+    generate_mock_audio_analysis,
+    is_librosa_available,
+    is_whisper_available,
+)
 from core.schema import (
+    AudioAnalysis,
     Caption,
     CutSegment,
     EditPlan,
@@ -62,6 +70,7 @@ def _init_state() -> None:
         "timeline_key": None,
         "uploaded_video_name": None,
         "execution_mode": "manual_approval",
+        "audio_analysis": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -157,6 +166,75 @@ def _dataframe_to_plan(df: pd.DataFrame, plan: EditPlan) -> EditPlan:
         for _, row in df.iterrows()
     ]
     return plan.model_copy(update={"timeline": timeline})
+
+
+def render_audio_analysis_results(analysis: AudioAnalysis) -> None:
+    """Render a completed AudioAnalysis in Tab 2 (metrics, transcript, energy)."""
+    source = "🟢 real (Whisper + Librosa)" if analysis.source == "real" else "🟡 mock fallback"
+    st.caption(f"Analysis source: {source} · duration **{analysis.duration_sec:.1f}s**")
+
+    col_dur, col_bpm, col_beats, col_sil = st.columns(4)
+    col_dur.metric("Duration", f"{analysis.duration_sec:.1f}s")
+    col_bpm.metric("BPM", f"{analysis.bpm:.0f}")
+    col_beats.metric("Beats detected", len(analysis.beats))
+    col_sil.metric("Silence gaps", len(analysis.silence_regions))
+
+    with st.expander("📝 Transcript", expanded=True):
+        if analysis.transcript:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "start (s)": s.start,
+                            "end (s)": s.end,
+                            "text": s.text,
+                            "conf": s.confidence,
+                        }
+                        for s in analysis.transcript
+                    ]
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.info("No speech detected (Whisper unavailable or silent clip).")
+
+    col_sil_tab, col_energy_tab = st.columns(2)
+    with col_sil_tab, st.expander("🔇 Silence regions (>1.5s)"):
+        if analysis.silence_regions:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {"start (s)": r.start, "end (s)": r.end, "duration (s)": r.duration}
+                        for r in analysis.silence_regions
+                    ]
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.write("No silence regions detected.")
+
+    with col_energy_tab, st.expander("⚡ High-energy windows (top 20%)"):
+        if analysis.high_energy_windows:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "start (s)": w.start,
+                            "end (s)": w.end,
+                            "peak_rms": w.peak_rms,
+                        }
+                        for w in analysis.high_energy_windows
+                    ]
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.write("No high-energy windows detected.")
+
+    st.caption("Beat/downbeat grids feed the Phase 3 edit engine for beat-synced cut snapping.")
 
 
 # ---------------------------------------------------------------------------
@@ -297,15 +375,31 @@ def render_analysis_tab() -> None:
         video_path.write_bytes(uploaded.getbuffer())
 
         st.video(str(video_path))
-        st.caption(f"Saved to `{video_path}` for the Phase 2–5 analysis engines.")
+        st.caption(f"Saved to `{video_path}` — stage it through the Phase 2–5 analysis engines.")
+
+        # Phase 2 capability banner
+        missing = [
+            name
+            for name, ok in [
+                ("librosa", is_librosa_available()),
+                ("openai-whisper", is_whisper_available()),
+                ("ffmpeg", ffmpeg_available()),
+            ]
+            if not ok
+        ]
+        if missing:
+            st.warning(
+                f"Missing analysis deps: {', '.join(missing)}. "
+                "Audio analysis will fall back to **mock data** until they're installed."
+            )
 
         col_run, col_plan = st.columns(2)
         with col_run:
-            st.button(
-                "🔍 Run Audio Analysis (Phase 2)",
-                disabled=True,
+            run_analysis = st.button(
+                "🔍 Run Audio Analysis",
+                type="primary",
                 use_container_width=True,
-                help="Whisper transcription + Librosa BPM/energy — implemented in Phase 2.",
+                help="Whisper transcription + Librosa BPM/energy/beat-grid.",
             )
         with col_plan:
             if st.button("⚡ Load mock cut manifest", use_container_width=True):
@@ -314,6 +408,27 @@ def render_analysis_tab() -> None:
                 )
                 st.session_state["timeline_df"] = None
                 st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
+
+        force_mock_audio = st.checkbox(
+            "Force mock analysis (instant, no Whisper/Librosa)",
+            value=False,
+            help="Skip model inference and use deterministic mock audio data.",
+        )
+
+        if run_analysis:
+            if force_mock_audio:
+                st.session_state["audio_analysis"] = generate_mock_audio_analysis(uploaded.name)
+            else:
+                with st.spinner("Analyzing audio — Whisper transcription + Librosa BPM/beat grid…"):
+                    analyzer = AudioAnalyzer()
+                    analysis = analyzer.analyze(video_path)
+                st.session_state["audio_analysis"] = analysis
+                if analyzer.last_error:
+                    st.info(analyzer.last_error)
+
+        analysis = st.session_state.get("audio_analysis")
+        if analysis is not None and analysis.video_title == uploaded.name:
+            render_audio_analysis_results(analysis)
     else:
         st.info("No video uploaded yet. Upload a clip to preview it and stage the analysis pipeline.")
         if st.button("Load sample mock manifest without video", use_container_width=True):
