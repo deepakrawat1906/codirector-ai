@@ -15,6 +15,7 @@ from core.schema import (
     Script,
     ScriptSection,
     SilenceRegion,
+    StoryBeatMatch,
     TranscriptSegment,
 )
 
@@ -99,6 +100,39 @@ def test_edit_plan_default_execution_mode():
     )
     assert plan.execution_mode == "manual_approval"
     assert plan.suggested_music_bpm == 0
+
+
+def test_story_beat_match_defaults_and_status():
+    match = StoryBeatMatch(script_beat_id="hook", video_start=1.0, video_end=5.0, match_confidence=0.9, status="matched")
+    assert match.duration == 4.0
+    assert match.matched_text == ""
+    missing = StoryBeatMatch(script_beat_id="outro", status="missing")
+    assert missing.video_end == 0.0 and missing.duration == 0.0
+    with pytest.raises(ValidationError):
+        StoryBeatMatch(script_beat_id="x", status="mismatched")  # not a valid literal
+
+
+def test_edit_plan_accepts_story_fields():
+    script = Script(
+        title="My Vlog",
+        target_video_type="vlog_10_15min",
+        sections=[_sample_section()],
+    )
+    match = StoryBeatMatch(script_beat_id="hook", video_start=0.0, video_end=4.0, status="matched")
+    plan = EditPlan(
+        video_title="clip.mp4",
+        target_pacing="moderate",
+        timeline=[CutSegment(start=0.0, end=4.0, action="keep")],
+        user_script=script,
+        story_outline="custom outline",
+        story_matches=[match],
+    )
+    assert plan.user_script == script
+    assert plan.story_outline == "custom outline"
+    assert plan.story_matches == [match]
+    payload = json.loads(plan.model_dump_json())
+    assert payload["user_script"]["title"] == "My Vlog"
+    assert payload["story_matches"][0]["script_beat_id"] == "hook"
 
 
 def test_edit_job_status_lifecycle():

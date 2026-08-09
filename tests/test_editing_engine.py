@@ -17,7 +17,10 @@ from core.schema import (
     EditPlan,
     EnergyWindow,
     QualityMetrics,
+    Script,
+    ScriptSection,
     SilenceRegion,
+    StoryBeatMatch,
     TranscriptSegment,
     VisionAnalysis,
 )
@@ -394,3 +397,145 @@ def test_engine_without_feedback_omits_feedback_block():
     engine = _engine_with(client)
     engine.build_edit_plan(_make_analysis())
     assert "LEARNED FEEDBACK RULES" not in client.calls[0]["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# Script-guided story editing (story matches -> Rules A/B/C)
+# ---------------------------------------------------------------------------
+
+
+def _story_analysis(**overrides) -> AudioAnalysis:
+    """20s clip with speech at [0,4] & [10,14], off-script ramble at [5,9]."""
+    defaults = {
+        "video_title": "clip.mp4",
+        "duration_sec": 20.0,
+        "transcript": [
+            TranscriptSegment(start=0.0, end=4.0, text="intro line"),
+            TranscriptSegment(start=5.0, end=9.0, text="ramble about nothing"),
+            TranscriptSegment(start=10.0, end=14.0, text="climax line"),
+        ],
+        "silence_regions": [],
+        "high_energy_windows": [],
+        "bpm": 120.0,
+        "downbeats": [2.0 * i for i in range(11)],
+        "source": "mock",
+    }
+    defaults.update(overrides)
+    return AudioAnalysis(**defaults)
+
+
+def _story_matches() -> list[StoryBeatMatch]:
+    return [
+        StoryBeatMatch(script_beat_id="intro", video_start=0.0, video_end=4.0, match_confidence=0.9, status="matched"),
+        StoryBeatMatch(script_beat_id="off_script_1", video_start=5.0, video_end=9.0, match_confidence=0.0, status="off_script"),
+        StoryBeatMatch(script_beat_id="climax", video_start=10.0, video_end=14.0, match_confidence=0.8, status="matched"),
+    ]
+
+
+def test_rule_based_story_keeps_beats_and_cuts_offscript():
+    plan = build_plan_from_analysis(_story_analysis(), story_matches=_story_matches())
+    intro = next(s for s in plan.timeline if s.start == 0.0 and s.end == 4.0)
+    assert intro.action == "keep" and "Rule A" in intro.reasoning
+    off = next(s for s in plan.timeline if s.start == 5.0 and s.end == 9.0)
+    assert off.action == "cut" and "Rule B" in off.reasoning
+    climax = next(s for s in plan.timeline if s.start == 10.0 and s.end == 14.0)
+    assert climax.action == "keep" and "Rule A" in climax.reasoning
+
+
+def test_rule_based_story_keeps_high_energy_offscript():
+    # Rule B override: off-script speech overlapping a high-energy window is kept.
+    analysis = _story_analysis(high_energy_windows=[EnergyWindow(start=6.0, end=8.0, peak_rms=0.9)])
+    plan = build_plan_from_analysis(analysis, story_matches=_story_matches())
+    off = next(s for s in plan.timeline if s.start == 5.0 and s.end == 9.0)
+    assert off.action == "keep" and "high-energy" in off.reasoning
+
+
+def test_rule_based_story_compresses_oversized_beat():
+    # Rule C: a matched beat beyond the profile's max clip length is compressed.
+    matches = [StoryBeatMatch(script_beat_id="intro", video_start=0.0, video_end=14.0, match_confidence=0.9, status="matched")]
+    plan = build_plan_from_analysis(_story_analysis(), story_matches=matches)  # cinematic max_clip_sec=12
+    beat = next(s for s in plan.timeline if s.action in ("keep", "speed_up") and s.start == 0.0)
+    assert beat.action == "speed_up" and beat.speed_factor == 1.8
+    assert "Rule A" in beat.reasoning
+
+
+def test_rule_based_story_is_contiguous_and_attaches_story():
+    story = Script(
+        title="My story",
+        target_video_type="vlog_10_15min",
+        sections=[ScriptSection(section_type="intro", title="Setup", spoken_text="intro", estimated_duration_sec=4)],
+    )
+    plan = build_plan_from_analysis(
+        _story_analysis(),
+        story_matches=_story_matches(),
+        story=story,
+        story_outline="custom outline",
+    )
+    for prev, cur in zip(plan.timeline, plan.timeline[1:]):
+        assert abs(prev.end - cur.start) < 1e-6
+    assert plan.user_script == story
+    assert plan.story_outline == "custom outline"
+    assert plan.story_matches == _story_matches()
+
+
+def test_engine_fallback_attaches_story_fields():
+    engine = EditingEngine(host="http://127.0.0.1:1")  # unroutable -> rule-based
+    matches = _story_matches()
+    story = Script(
+        title="My story",
+        target_video_type="vlog_10_15min",
+        sections=[ScriptSection(section_type="hook", title="Cold open", spoken_text="hook", estimated_duration_sec=5)],
+    )
+    plan = engine.build_edit_plan(_story_analysis(), story=story, story_outline=None, story_matches=matches)
+    assert engine.used_fallback is True
+    assert plan.user_script == story
+    assert plan.story_matches == matches
+    assert plan.story_outline is None
+
+
+def test_engine_llm_injects_story_context_and_attaches_fields():
+    client = _FakeClient(
+        responses=[
+            {
+                "video_title": "clip.mp4",
+                "target_pacing": "moderate",
+                "timeline": [{"start": 0.0, "end": 4.0, "action": "keep"}],
+                "suggested_music_bpm": 90,
+                "execution_mode": "manual_approval",
+            }
+        ]
+    )
+    engine = _engine_with(client)
+    matches = _story_matches()
+    story = Script(
+        title="My story",
+        target_video_type="vlog_10_15min",
+        sections=[ScriptSection(section_type="intro", title="Setup", spoken_text="intro line", estimated_duration_sec=4)],
+    )
+    plan = engine.build_edit_plan(_story_analysis(), story=story, story_matches=matches)
+    assert engine.used_fallback is False
+    assert plan.user_script == story
+    assert plan.story_matches == matches
+    prompt = client.calls[0]["prompt"]
+    assert "STORY CONTEXT:" in prompt
+    assert "SCRIPT TITLE: My story" in prompt
+    assert "intro" in prompt
+    # the script-guided rules live in the system prompt
+    assert "SCRIPT-GUIDED RULES" in client.calls[0]["system"]
+
+
+def test_engine_llm_without_story_omits_story_block():
+    client = _FakeClient(
+        responses=[
+            {
+                "video_title": "clip.mp4",
+                "target_pacing": "moderate",
+                "timeline": [{"start": 0.0, "end": 4.0, "action": "keep"}],
+                "suggested_music_bpm": 90,
+                "execution_mode": "manual_approval",
+            }
+        ]
+    )
+    engine = _engine_with(client)
+    engine.build_edit_plan(_story_analysis())
+    assert "STORY CONTEXT:" not in client.calls[0]["prompt"]
