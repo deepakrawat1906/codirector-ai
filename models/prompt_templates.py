@@ -99,7 +99,49 @@ RULES:
 - Confidence < 0.5 means the engine is unsure; prefer "keep" in that case.
 - Keep every reasoning string SHORT (≤ 8 words). A verbose manifest is truncated.
 - Respect VISION CONTEXT when present: keep sharp, steady, well-exposed spans;
-  cut or speed through blurry/shaky/badly-exposed spans. Ignore when absent."""
+  cut or speed through blurry/shaky/badly-exposed spans. Ignore when absent.
+
+SCRIPT-GUIDED RULES (apply ONLY when STORY CONTEXT is present; else ignore):
+- Rule A (structure first): Preserve every "matched" script story beat
+  SEQUENTIALLY — never cut or reorder a core narrative beat; keep its aligned
+  video span (apply profile pacing on top, below).
+- Rule B (off-script): "off_script" spans are speech that belongs to no beat —
+  cut or speed them, UNLESS they overlap a HIGH-ENERGY WINDOW or VISION CONTEXT
+  flags a high-emotional-value moment (blooper, genuine reaction); then keep.
+- Rule C (pacing on top): apply the profile's clip lengths / jump cuts / speed
+  ramps AFTER the script structure is locked, never before.
+- "missing" beats have no on-tape speech — do not fabricate video for them."""
+
+
+def render_story_section(
+    *,
+    script_title: str = "",
+    beats: list[tuple[str, str]] | None = None,
+    matches: list | None = None,
+) -> str:
+    """Render STORY CONTEXT for the edit-decision prompt.
+
+    ``beats`` are ``(beat_id, spoken_text)`` pairs from the script/outline and
+    ``matches`` the :class:`~core.schema.StoryBeatMatch` alignments. Returns an
+    empty string when there is nothing to guide on, so script-less callers see
+    an unchanged prompt.
+    """
+    if not beats and not matches:
+        return ""
+    lines: list[str] = []
+    if script_title:
+        lines.append(f"SCRIPT TITLE: {script_title}")
+    if beats:
+        lines.append("SCRIPT STORY BEATS (in order):")
+        lines.extend(f"  {bid}: {text[:200]}" for bid, text in beats)
+    if matches:
+        lines.append("BEAT -> VIDEO ALIGNMENT (script_beat_id: [start-end]s conf status):")
+        for m in matches:
+            if m.status == "missing":
+                lines.append(f"  {m.script_beat_id}: <missing>  ({m.status})")
+            else:
+                lines.append(f"  {m.script_beat_id}: [{m.video_start:.1f}-{m.video_end:.1f}]s {m.match_confidence:.2f} {m.status}")
+    return "\n".join(lines)
 
 
 def build_edit_decision_prompt(
@@ -115,6 +157,7 @@ def build_edit_decision_prompt(
     scene_tags: list[str] | None = None,
     detected_objects: list[str] | None = None,
     quality_flags: list[str] | None = None,
+    story_section: str = "",
 ) -> str:
     """Build the user prompt for an edit-manifest request (Phase 3).
 
@@ -122,6 +165,9 @@ def build_edit_decision_prompt(
     vision context; each ``quality_flags`` entry is pre-rendered text like
     ``"blurry at [0.00-4.00]s"``. The VISION CONTEXT block is omitted entirely
     when none is supplied so Phase 3 callers see an unchanged prompt.
+    ``story_section`` is the STORY CONTEXT block (script beats + alignments)
+    produced by :func:`render_story_section`; when empty the prompt has no
+    script guidance.
     """
     feedback_section = (
         f"\nLEARNED FEEDBACK RULES (respect these preferences):\n{past_feedback}\n"
@@ -138,12 +184,13 @@ def build_edit_decision_prompt(
         vision_lines.extend(f"- {line}" for line in quality_flags)
     vision_section = "\n".join(vision_lines)
     vision_block = f"VISION CONTEXT:\n{vision_section}\n\n" if vision_lines else ""
+    story_block = f"STORY CONTEXT:\n{story_section}\n\n" if story_section else ""
     return f"""\
 VIDEO: {video_title}
 EDITING PROFILE: {profile_name}
 PROFILE RULES: {profile_rules}
 
-SHOT BOUNDARIES (sec): {shot_boundaries}
+{story_block}SHOT BOUNDARIES (sec): {shot_boundaries}
 SILENCE REGIONS (start,end) sec: {silence_regions}
 HIGH-ENERGY WINDOWS (start,end) sec: {high_energy_windows}
 {vision_block}TRANSCRIPT:

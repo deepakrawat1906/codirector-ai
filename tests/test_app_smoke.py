@@ -223,3 +223,90 @@ def test_generate_ai_cut_plan_button():
         assert seg.end > seg.start
         cursor = seg.end
     assert cursor > 0.0
+
+
+def test_script_guided_cut_plan_aligns_story_beats():
+    # End-to-end offline script-guided flow: generate a script (Tab 1), upload a
+    # clip, force mock audio + mock story mapping + rule-based plan (Tab 2), then
+    # "Generate AI Cut Plan" must attach the script and a beat->clip alignment to
+    # the plan, and the Tab 3 story-mapping view must render without exceptions.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=120)
+    at.run()
+    assert not at.exception, f"initial render failed: {at.exception}"
+
+    # Tab 1: mock script generation fills session_state["script"].
+    force_mock = next(c for c in at.checkbox if "mock" in c.label.lower())
+    force_mock.check()
+    at.run()
+    at.text_area[0].set_value("street food adventure")
+    at.run()
+    gen_btn = next(b for b in at.button if b.label == "✨ Generate Script")
+    gen_btn.click()
+    at.run()
+    assert not at.exception, f"script generation failed: {at.exception}"
+    assert at.session_state["script"] is not None
+
+    # Tab 2: upload, force mock audio + mock story mapping + rule-based plan.
+    at.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    at.run()
+    mock_audio = next(c for c in at.checkbox if "mock analysis" in c.label.lower())
+    mock_audio.check()
+    at.run()
+    mock_story = next(c for c in at.checkbox if "mock story" in c.label.lower())
+    mock_story.check()
+    at.run()
+    rule_based = next(c for c in at.checkbox if "rule-based" in c.label.lower())
+    rule_based.check()
+    at.run()
+
+    gen_cut = next(b for b in at.button if b.label == "🤖 Generate AI Cut Plan")
+    gen_cut.click()
+    at.run()
+
+    assert not at.exception, f"script-guided cut plan failed: {at.exception}"
+    plan = at.session_state["edit_plan"]
+    assert plan is not None
+    assert plan.user_script is not None  # the Tab 1 script steered the edit
+    assert plan.story_matches, "story beats should be aligned to the raw clip"
+    statuses = {m.status for m in plan.story_matches}
+    assert statuses >= {"matched", "off_script", "missing"}  # mock mapping shows all three
+    assert at.session_state["story_matches"] == plan.story_matches
+
+
+def test_custom_outline_guides_cut_plan():
+    # Pasting a custom outline (no Tab 1 script) must still align beats and steer
+    # the plan, exercising the outline_to_beats + mock mapping path offline.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=120)
+    at.run()
+    assert not at.exception
+
+    at.file_uploader[0].set_value(("tone.mp4", _tiny_wav_bytes(), "video/mp4"))
+    at.run()
+    mock_audio = next(c for c in at.checkbox if "mock analysis" in c.label.lower())
+    mock_audio.check()
+    at.run()
+    # story_source defaults to "script" but no script exists -> forces outline; paste one.
+    # text_area[0] = Tab 1 idea, [1] = Tab 2 story outline (no script generated here).
+    at.text_area[1].set_value("Hook: the stall.\nSetup: waiting in line.\nClimax: it went wrong.")
+    at.run()
+    mock_story = next(c for c in at.checkbox if "mock story" in c.label.lower())
+    mock_story.check()
+    at.run()
+    rule_based = next(c for c in at.checkbox if "rule-based" in c.label.lower())
+    rule_based.check()
+    at.run()
+
+    gen_cut = next(b for b in at.button if b.label == "🤖 Generate AI Cut Plan")
+    gen_cut.click()
+    at.run()
+
+    assert not at.exception, f"outline-guided cut plan failed: {at.exception}"
+    plan = at.session_state["edit_plan"]
+    assert plan.user_script is None
+    assert plan.story_outline and "Hook" in plan.story_outline
+    assert plan.story_matches
+    # mock mapping marks every beat matched except the last (missing) + one off-script tail
+    ids = [m.script_beat_id for m in plan.story_matches if m.status == "matched"]
+    assert ids == ["beat_1", "beat_2"]
+    statuses = {m.status for m in plan.story_matches}
+    assert statuses >= {"matched", "off_script", "missing"}

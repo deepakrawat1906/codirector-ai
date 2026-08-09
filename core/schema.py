@@ -97,15 +97,47 @@ class CutSegment(BaseModel):
 
 ExecutionMode = Literal["manual_approval", "fully_automated"]
 
+StoryBeatStatus = Literal["matched", "off_script", "missing"]
+
+
+class StoryBeatMatch(BaseModel):
+    """An alignment between one script beat and a span of the raw video.
+
+    Produced by the story alignment engine (``core/story_aligner.py``): a beat
+    is ``matched`` when transcript speech overlaps its keywords at or above a
+    confidence floor, ``off_script`` when the span is speech that belongs to no
+    beat (rambling / filler), and ``missing`` when a beat never appears on tape
+    (empty span). ``match_confidence`` is a 0–1 keyword-overlap score.
+    """
+
+    script_beat_id: str = Field(description="Unique beat id — section_type for scripts, beat_N for outlines")
+    video_start: float = Field(default=0.0, ge=0)
+    video_end: float = Field(default=0.0, ge=0)
+    match_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    status: StoryBeatStatus = Field(default="missing")
+    matched_text: str = Field(default="", description="Transcript text aligned to this beat")
+
+    @property
+    def duration(self) -> float:
+        return round(max(self.video_end - self.video_start, 0.0), 3)
+
 
 class EditPlan(BaseModel):
-    """Deterministic edit manifest produced by the Ollama decision engine."""
+    """Deterministic edit manifest produced by the Ollama decision engine.
+
+    When a user script / outline was supplied, ``user_script``/``story_outline``
+    record the story the editor was asked to follow and ``story_matches`` the
+    script-beat → raw-video alignments that guided the decisions (Rules A–C).
+    """
 
     video_title: str
     target_pacing: str
     timeline: list[CutSegment]
     suggested_music_bpm: int = Field(default=0, ge=0)
     execution_mode: ExecutionMode = Field(default="manual_approval")
+    user_script: Script | None = Field(default=None, description="Structured script that steered the edit")
+    story_outline: str | None = Field(default=None, description="Free-text outline when no structured script was used")
+    story_matches: list[StoryBeatMatch] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

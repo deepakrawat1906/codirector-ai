@@ -42,9 +42,16 @@ from core.schema import (
     EditPlan,
     ExecutionMode,
     Script,
+    StoryBeatMatch,
     VisionAnalysis,
 )
 from core.script_generator import ScriptGenerator, generate_mock_script
+from core.story_aligner import (
+    StoryAligner,
+    generate_mock_story_matches,
+    outline_to_beats,
+    script_to_beats,
+)
 from core.vision_analyzer import VisionAnalyzer
 from core.youtube_publisher import (
     ChapterGenerator,
@@ -85,6 +92,9 @@ def _init_state() -> None:
         "audio_analysis": None,
         "vision_analysis": None,
         "profile_key": "",
+        "story_outline": "",
+        "story_source": "script",
+        "story_matches": [],
         "batch_results": [],
         "chapters": [],
         "publish_report": None,
@@ -124,6 +134,120 @@ def _mode_label(mode: ExecutionMode) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Story-guided editing helpers (script/outline -> beat alignment)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_story() -> tuple[Script | None, str]:
+    """Return the (script, outline) the user chose for this edit.
+
+    ``script`` is the Tab 1 generated :class:`Script` when the user chose it as
+    the story source; otherwise ``outline`` is the pasted custom story/vlog
+    outline. Exactly one is meaningful at a time.
+    """
+    script = st.session_state.get("script")
+    if st.session_state.get("story_source") == "script" and script is not None:
+        return script, ""
+    return None, st.session_state.get("story_outline", "")
+
+
+def _story_beats(story: Script | None, outline: str) -> list[tuple[str, str]]:
+    """Canonical (beat_id, text) pairs for a script or a pasted outline."""
+    if story is not None:
+        return script_to_beats(story)
+    return outline_to_beats(outline)
+
+
+def _build_story_matches(
+    analysis: AudioAnalysis,
+    vision: VisionAnalysis | None,
+    story: Script | None,
+    outline: str,
+    force_mock: bool = False,
+) -> list[StoryBeatMatch]:
+    """Align script beats to the raw footage — real keyword matcher or mock.
+
+    The keyword aligner is pure Python (no models), so the real path is fully
+    offline; ``force_mock`` gives a deterministic all-statuses preview.
+    """
+    beats = _story_beats(story, outline)
+    if not beats:
+        return []
+    if force_mock or not analysis.transcript:
+        return generate_mock_story_matches(analysis, beats)
+    boundaries = vision.scene_boundaries if vision is not None else []
+    return StoryAligner().align(analysis.transcript, boundaries, beats)
+
+
+def _analysis_for_title(video_title: str) -> AudioAnalysis:
+    """Best available AudioAnalysis for a video title (session or mock)."""
+    known = st.session_state.get("audio_analysis")
+    if known is not None and known.video_title == video_title:
+        return known
+    return generate_mock_audio_analysis(video_title)
+
+
+def _story_mapping_chart(plan: EditPlan) -> alt.Chart | None:
+    """Two-panel timeline: script-beat alignment (top) + edit decisions (bottom).
+
+    Categorical colors follow the dataviz method: story statuses and edit
+    actions use fixed, distinct hues (never cycled), thin rounded bars, a
+    single shared time axis, and a top legend.
+    """
+    base_theme = st.get_option("theme.base")
+    base_theme = base_theme if base_theme in ("light", "dark") else "light"
+    status_colors = {
+        "matched": {"light": "#1baf7a", "dark": "#199e70"},
+        "off_script": {"light": "#eb6834", "dark": "#d95926"},
+        "missing": {"light": "#8a8884", "dark": "#a9a7a0"},
+        "keep": {"light": "#2a78d6", "dark": "#3987e5"},
+        "cut": {"light": "#c0392b", "dark": "#e14a3b"},
+        "speed_up": {"light": "#b58500", "dark": "#d9a81f"},
+        "zoom_in": {"light": "#7d5bbf", "dark": "#9b7fd4"},
+    }
+    color_of = {k: v[base_theme] for k, v in status_colors.items()}
+
+    rows = [
+        {"layer": "Story beat", "label": m.script_beat_id, "start": m.video_start, "end": m.video_end, "status": m.status}
+        for m in plan.story_matches
+        if m.video_end > m.video_start
+    ]
+    rows += [
+        {"layer": "Edit", "label": seg.action, "start": seg.start, "end": seg.end, "status": seg.action}
+        for seg in plan.timeline
+    ]
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+
+    domain = list(status_colors)
+    return (
+        alt.Chart(df)
+        .mark_bar(height=14, cornerRadius=3)
+        .encode(
+            x=alt.X("start:Q", title="time (s)", axis=alt.Axis(grid=False)),
+            x2="end:Q",
+            y=alt.Y("label:N", title=None, axis=alt.Axis(labelLimit=90)),
+            color=alt.Color(
+                "status:N",
+                scale=alt.Scale(domain=domain, range=[color_of[k] for k in domain]),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            tooltip=[
+                alt.Tooltip("layer:N", title="Layer"),
+                alt.Tooltip("label:N", title="Label"),
+                alt.Tooltip("start:Q", title="start (s)", format=".2f"),
+                alt.Tooltip("end:Q", title="end (s)", format=".2f"),
+                alt.Tooltip("status:N", title="Status"),
+            ],
+        )
+        .properties(height=120)
+        .facet(facet=alt.Facet("layer:N", title=None), columns=1)
+        .resolve_scale(y="independent")
+    )
+
+
+# ---------------------------------------------------------------------------
 # Mock data (offline fallbacks)
 # ---------------------------------------------------------------------------
 
@@ -139,8 +263,18 @@ def _build_mock_captions() -> list[Caption]:
     ]
 
 
-def _build_mock_edit_plan(video_title: str = "sample_vlog.mp4", mode: ExecutionMode = "manual_approval") -> EditPlan:
-    """Deterministic cut manifest so the Timeline tab renders without Ollama."""
+def _build_mock_edit_plan(
+    video_title: str = "sample_vlog.mp4",
+    mode: ExecutionMode = "manual_approval",
+    story: Script | None = None,
+    story_outline: str | None = None,
+    story_matches: list[StoryBeatMatch] | None = None,
+) -> EditPlan:
+    """Deterministic cut manifest so the Timeline tab renders without Ollama.
+
+    Optionally attaches a script/outline and its beat alignment so the story
+    mapping view renders in fully-offline demo flows.
+    """
     segments = [
         CutSegment(start=0.0, end=4.2, action="keep", reasoning="Strong hook — face centered, high audio energy", confidence_score=0.92),
         CutSegment(start=4.2, end=6.5, action="cut", reasoning="2.3s of silence after the hook — dead air", confidence_score=0.88),
@@ -156,6 +290,9 @@ def _build_mock_edit_plan(video_title: str = "sample_vlog.mp4", mode: ExecutionM
         timeline=segments,
         suggested_music_bpm=90,
         execution_mode=mode,
+        user_script=story,
+        story_outline=story_outline,
+        story_matches=story_matches or [],
     )
 
 
@@ -576,9 +713,17 @@ def render_analysis_tab() -> None:
             )
         with col_plan:
             if st.button("⚡ Load mock cut manifest", use_container_width=True):
+                story, outline = _resolve_story()
+                mock_analysis = generate_mock_audio_analysis(uploaded.name)
+                matches = _build_story_matches(mock_analysis, None, story, outline, force_mock=True)
                 st.session_state["edit_plan"] = _build_mock_edit_plan(
-                    video_title=uploaded.name, mode=execution_mode
+                    video_title=uploaded.name,
+                    mode=execution_mode,
+                    story=story,
+                    story_outline=outline or None,
+                    story_matches=matches,
                 )
+                st.session_state["story_matches"] = matches
                 st.session_state["timeline_df"] = None
                 st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
         with col_edit:
@@ -588,6 +733,48 @@ def render_analysis_tab() -> None:
                 use_container_width=True,
                 help="Ollama edit-decision engine — rule-based fallback when offline.",
             )
+
+        st.divider()
+        st.markdown("#### 🎭 Story for this edit")
+        st.caption("Script-guided editing aligns your script (Tab 1) or a custom outline to the footage — core beats are kept sequentially, off-script rambling is cut unless it's a high-energy moment.")
+        tab1_script = st.session_state.get("script")
+        if tab1_script is not None:
+            st.radio(
+                "Story source",
+                options=["script", "outline"],
+                index=0 if st.session_state.get("story_source") == "script" else 1,
+                key="story_source",
+                horizontal=True,
+                format_func={"script": "📜 Script from Tab 1", "outline": "📝 Custom outline"}.get,
+            )
+        else:
+            st.session_state["story_source"] = "outline"
+            st.info("No script generated in Tab 1 — you can still paste a custom story/vlog outline below.")
+        if st.session_state.get("story_source") == "outline":
+            st.session_state["story_outline"] = st.text_area(
+                "Story / vlog outline (one beat per line)",
+                value=st.session_state.get("story_outline") or "",
+                placeholder=(
+                    "Hook — the street food stall that looked too good to be true\n"
+                    "Setup — waiting in line, ordering, first bite\n"
+                    "Climax — the moment it all went wrong\n"
+                    "Outro — the recovery + subscribe"
+                ),
+                height=130,
+            )
+            outline_ready = bool((st.session_state.get("story_outline") or "").strip())
+        else:
+            st.session_state["story_outline"] = ""
+            outline_ready = False
+            st.caption(f"Using the Tab 1 script: **{tab1_script.title}** — {len(tab1_script.sections)} story beats.")
+        force_mock_story = st.checkbox(
+            "Force mock story mapping (instant, deterministic)",
+            value=False,
+            help="Skip keyword alignment and use a fixed beat->clip mapping that shows all three statuses.",
+        )
+        if st.session_state.get("story_source") == "outline" and not outline_ready:
+            st.caption("⚠️ Paste an outline above — without one the plan has no script guidance (falls back to plain analysis editing).")
+        st.divider()
 
         profile_key = st.selectbox(
             "Editing profile (steers AI cut decisions)",
@@ -660,6 +847,8 @@ def render_analysis_tab() -> None:
                 analysis_for_plan = generate_mock_audio_analysis(uploaded.name)
             known_vision = st.session_state.get("vision_analysis")
             vision_for_plan = known_vision if known_vision is not None and known_vision.video_title == uploaded.name else None
+            story, outline = _resolve_story()
+            matches = _build_story_matches(analysis_for_plan, vision_for_plan, story, outline, force_mock=force_mock_story)
             engine = EditingEngine()
             with st.spinner("Building AI cut plan — Ollama edit-decision engine…"):
                 plan = engine.build_edit_plan(
@@ -670,14 +859,19 @@ def render_analysis_tab() -> None:
                     force_rule_based=force_rule_based,
                     vision=vision_for_plan,
                     past_feedback=_feedback_store.feedback_rules(),
+                    story=story,
+                    story_outline=outline or None,
+                    story_matches=matches,
                 )
             if engine.last_error:
                 st.info(engine.last_error)
             st.session_state["edit_plan"] = plan
+            st.session_state["story_matches"] = matches
             st.session_state["timeline_df"] = None
             source = "rule-based" if engine.used_fallback else "LLM"
+            guided = f" · **{len(matches)} story beats aligned**" if matches else ""
             st.success(
-                f"Cut plan ready — {len(plan.timeline)} segments from a **{source}** decision. "
+                f"Cut plan ready — {len(plan.timeline)} segments from a **{source}** decision{guided}. "
                 "Open the **AI Cut Manifest** tab to review & override."
             )
 
@@ -690,7 +884,13 @@ def render_analysis_tab() -> None:
     else:
         st.info("No video uploaded yet. Upload a clip to preview it and stage the analysis pipeline.")
         if st.button("Load sample mock manifest without video", use_container_width=True):
-            st.session_state["edit_plan"] = _build_mock_edit_plan(mode=execution_mode)
+            story, outline = _resolve_story()
+            mock_analysis = generate_mock_audio_analysis("sample_vlog.mp4")
+            matches = _build_story_matches(mock_analysis, None, story, outline, force_mock=True)
+            st.session_state["edit_plan"] = _build_mock_edit_plan(
+                mode=execution_mode, story=story, story_outline=outline or None, story_matches=matches
+            )
+            st.session_state["story_matches"] = matches
             st.session_state["timeline_df"] = None
             st.success("Mock EditPlan loaded — open the **AI Cut Manifest** tab.")
 
@@ -698,6 +898,48 @@ def render_analysis_tab() -> None:
 # ---------------------------------------------------------------------------
 # Tab 3 — AI Cut Manifest & Timeline
 # ---------------------------------------------------------------------------
+
+
+def render_story_mapping(plan: EditPlan) -> None:
+    """Visualize how raw clips align to script beats next to the cut decisions."""
+    st.markdown("#### 🗺️ Story mapping — script beats → raw video")
+    matched = sum(1 for m in plan.story_matches if m.status == "matched")
+    off = sum(1 for m in plan.story_matches if m.status == "off_script")
+    missing = sum(1 for m in plan.story_matches if m.status == "missing")
+    st.caption(
+        f"{len(plan.story_matches)} story beat(s) · "
+        f"**{matched} matched** · **{off} off-script** · **{missing} missing** — "
+        "matched beats are preserved sequentially (Rule A), off-script spans are "
+        "cut unless high-energy (Rule B), profile pacing applies on top (Rule C)."
+    )
+
+    chart = _story_mapping_chart(plan)
+    if chart is not None:
+        st.altair_chart(chart, use_container_width=True)
+
+    if plan.story_matches:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "beat": m.script_beat_id,
+                        "status": m.status,
+                        "video_start (s)": m.video_start,
+                        "video_end (s)": m.video_end,
+                        "confidence": m.match_confidence,
+                        "matched transcript": m.matched_text[:120],
+                    }
+                    for m in plan.story_matches
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "confidence": st.column_config.ProgressColumn("confidence", min_value=0.0, max_value=1.0, width="small"),
+            },
+        )
+    else:
+        st.caption("No story beats aligned yet.")
 
 
 def render_manifest_tab() -> None:
@@ -725,6 +967,25 @@ def render_manifest_tab() -> None:
         f"Input **{total_in:.1f}s** → kept **{kept:.1f}s** ("
         f"{total_in - kept:.1f}s removed/compressed) · {len(plan.timeline)} segments"
     )
+
+    if plan.story_matches:
+        render_story_mapping(plan)
+    else:
+        story, outline = _resolve_story()
+        if story is not None or (outline or "").strip():
+            st.markdown("#### 🗺️ Story mapping — script beats → raw video")
+            st.caption("No beats aligned yet for this plan. Align the script/outline to the clip to enable script-guided rules.")
+            if st.button("🗺️ Auto-align story beats to this clip", use_container_width=False):
+                analysis = _analysis_for_title(plan.video_title)
+                known_vision = st.session_state.get("vision_analysis")
+                vision = known_vision if known_vision is not None and known_vision.video_title == plan.video_title else None
+                matches = _build_story_matches(analysis, vision, story, outline, force_mock=not bool(analysis.transcript))
+                if matches:
+                    st.session_state["edit_plan"] = plan.model_copy(update={"story_matches": matches})
+                    st.session_state["story_matches"] = matches
+                    st.rerun()
+                else:
+                    st.warning("No story beats found — paste an outline or generate a script in Tab 1.")
 
     df = st.session_state["timeline_df"]
     edited = st.data_editor(
@@ -1201,7 +1462,8 @@ with st.sidebar:
     st.markdown("- `models/prompt_templates.py` — LLM prompts")
     st.markdown("- `config/*.yaml` — profiles & caption styles")
     st.divider()
-    st.markdown("**Up next:** Phase 3.5 captions (MediaPipe) · Phase 7 DevOps & CI/CD")
+    st.markdown("**Script-guided editing** — story beats aligned to raw clips (Rules A/B/C)")
+    st.markdown("**Next up:** better semantic alignment (embeddings) & beat-aware render")
 
 # ---------------------------------------------------------------------------
 # Tabs
