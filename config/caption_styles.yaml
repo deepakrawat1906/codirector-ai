@@ -1,0 +1,108 @@
+# CoDirector AI — Caption Styles
+# -------------------------------
+# Caption rendering rules consumed by core/caption_engine.py (Phase 3.5) and the
+# caption preview tab. `style_preset` values referenced from editing_profiles.yaml
+# must exist here.
+#
+# `auto_positioning` describes the default safe-zone placement before MediaPipe
+# face-collision avoidance kicks in. `safe_zones` are relative to frame size:
+#   y = top_margin / bottom_margin offset from the frame edge (0.0–1.0)
+
+styles:
+  cinematic:
+    font:
+      family: "Montserrat"
+      size_px: 72
+      weight: 600
+    colors:
+      primary: "#FFFFFF"
+      outline: "#000000"
+      shadow: "rgba(0,0,0,0.75)"
+      background: "rgba(0,0,0,0.35)"
+    effects:
+      letterbox: true
+      animation: "fade"
+      uppercase: false
+    auto_positioning:
+      x: "center"
+      y: "bottom_safe"
+      safe_zones:
+        top_margin: 0.12
+        bottom_margin: 0.10
+        side_margin: 0.05
+      avoid_faces: true
+      face_buffer_px: 40
+
+  bold:
+    font:
+      family: "Arial Black"
+      size_px: 84
+      weight: 900
+    colors:
+      primary: "#FFD93D"
+      outline: "#000000"
+      shadow: "rgba(0,0,0,0.85)"
+      background: "rgba(0,0,0,0.45)"
+    effects:
+      letterbox: false
+      animation: "pop"
+      uppercase: true
+    auto_positioning:
+      x: "center"
+      y: "upper_third"
+      safe_zones:
+        top_margin: 0.25
+        bottom_margin: 0.12
+        side_margin: 0.06
+      avoid_faces: true
+      face_buffer_px: 50
+
+  shorts:
+    font:
+      family: "Roboto"
+      size_px: 96
+      weight: 800
+    colors:
+      primary: "#FFFFFF"
+      outline: "#000000"
+      shadow: "rgba(0,0,0,0.90)"
+      background: "rgba(0,0,0,0.30)"
+    effects:
+      letterbox: false
+      animation: "slide"
+      uppercase: true
+    auto_positioning:
+      x: "center"
+      y: "center_lower"
+      safe_zones:
+        top_margin: 0.20
+        bottom_margin: 0.22
+        side_margin: 0.04
+      avoid_faces: true
+      face_buffer_px: 60
+    frame:
+      aspect_ratio: "9:16"
+
+  clean_minimal:
+    font:
+      family: "Inter"
+      size_px: 60
+      weight: 500
+    colors:
+      primary: "#FFFFFF"
+      outline: "#000000"
+      shadow: "rgba(0,0,0,0.60)"
+      background: "rgba(0,0,0,0.20)"
+    effects:
+      letterbox: false
+      animation: "fade"
+      uppercase: false
+    auto_positioning:
+      x: "center"
+      y: "bottom_safe"
+      safe_zones:
+        top_margin: 0.10
+        bottom_margin: 0.08
+        side_margin: 0.05
+      avoid_faces: true
+      face_buffer_px: 40

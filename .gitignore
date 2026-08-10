@@ -23,6 +23,10 @@ data/*
 *.wav
 *.mp3
 
+# Model weights (downloaded on demand, e.g. ultralytics yolov8n.pt, mediapipe face model)
+*.pt
+*.tflite
+
 # Environment & Logs
 .env
 .streamlit/
